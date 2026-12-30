@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- VINTF manifest fragment for the NX2Phone AIDL composer3 HAL. -->
+<!-- Project maintainer: EreCore (Dean Schroeder) -->
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.graphics.composer3</name>
+        <version>5</version>
+        <fqname>IComposer/default</fqname>
+    </hal>
+</manifest>

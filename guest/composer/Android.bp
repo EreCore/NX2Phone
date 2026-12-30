@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Soong build definitions for NX2Phone Composer (C11 core library + AIDL V5 HAL service).
+// Project maintainer: EreCore (Dean Schroeder)
+
+cc_library_static {
+    name: "libnx2composer_core",
+    vendor: true,
+    srcs: [
+        "core/nx2_composer_core.c",
+    ],
+    local_include_dirs: [
+        "core",
+        "../../common",
+    ],
+    export_include_dirs: [
+        "core",
+    ],
+    cflags: [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+}
+
+cc_binary {
+    name: "vendor.nx2.graphics.composer-service",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["hal/nx2_composer.rc"],
+    vintf_fragments: ["hal/nx2_composer.xml"],
+    srcs: [
+        "hal/composer_service.cpp",
+    ],
+    static_libs: [
+        "libnx2composer_core",
+        "libaidlcommonsupport",
+    ],
+    header_libs: [
+        "android.hardware.graphics.composer3-command-buffer",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "libbinder",
+        "liblog",
+        "libutils",
+        "libcutils",
+        "libfmq",
+        "libsync",
+        "android.hardware.graphics.composer3-V5-ndk",
+        "android.hardware.graphics.common-V7-ndk",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.drm.common-V1-ndk",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+}

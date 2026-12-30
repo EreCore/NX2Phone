@@ -1,0 +1,43 @@
+nx2: no profiles without a JIT, and dex2oat gives up single classes
+
+AndroidRuntime passes -Xjitsaveprofilinginfo even with dalvik.vm.usejit=false.
+ART then maps the JIT's memory twice, which one address space cannot do.
+dex2oat aborted when a static initializer used a record's hashCode
+(invoke-custom); now only that class stays uninitialized in the boot image.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/runtime/interpreter/interpreter_common.cc b/runtime/interpreter/interpreter_common.cc
+index 2aed506..fed695d 100644
+--- a/runtime/interpreter/interpreter_common.cc
++++ b/runtime/interpreter/interpreter_common.cc
+@@ -1127,7 +1127,13 @@ bool DoInvokeCustom(Thread* self,
+   // invoke-custom is not supported in transactions. In transactions
+   // there is a limited set of types supported. invoke-custom allows
+   // running arbitrary code and instantiating arbitrary types.
+-  CHECK(!Runtime::Current()->IsActiveTransaction());
++  // Give up this one class: it is then initialized on the device.
++  if (UNLIKELY(Runtime::Current()->IsActiveTransaction())) {
++    Runtime::Current()->GetClassLinker()->AbortTransactionF(
++        self, "invoke-custom in %s", shadow_frame.GetMethod()->PrettyMethod().c_str());
++    DCHECK(self->IsExceptionPending());
++    return false;
++  }
+ 
+   ObjPtr<mirror::CallSite> call_site = DoResolveCallSite(self, shadow_frame, call_site_idx);
+   if (call_site.IsNull()) {
+diff --git a/runtime/runtime.cc b/runtime/runtime.cc
+index 6a1c24f..f220aee 100644
+--- a/runtime/runtime.cc
++++ b/runtime/runtime.cc
+@@ -1982,6 +1982,11 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+     jit_options_->SetUseJitCompilation(false);
+     jit_options_->SetSaveProfilingInfo(false);
+   }
++  if (!jit_options_->UseJitCompilation()) {
++    // AndroidRuntime asks for profiles in any case. They only help a compiler on the
++    // device, and the JIT's memory they need cannot be mapped twice in one address space.
++    jit_options_->SetSaveProfilingInfo(false);
++  }
+ 
+   // Use MemMap arena pool for jit, malloc otherwise. Malloc arenas are faster to allocate but
+   // can't be trimmed as easily.

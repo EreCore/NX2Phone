@@ -1,0 +1,182 @@
+Every picture given to /dev/nx2gfx comes with a sync_file that signals when it
+was on the screen, with that time. SurfaceFlinger counts on it for its rhythm.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 888a9de..6bcbf04 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -60,7 +60,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+ 	lkl_init lkl_cleanup lkl_guest_syscall lkl_task_clone_from lkl_task_exit \
+ 	nx2h_buf_alloc nx2h_buf_free nx2h_buf_access nx2h_buf_state \
+-	nx2h_scr_info nx2h_scr_present nx2h_scr_vsync
++	nx2h_scr_info nx2h_scr_present nx2h_scr_vsync nx2h_scr_shown
+ 
+ ifeq ($(CONFIG_OUTPUT_FORMAT),elf32-i386)
+ LKL_ENTRY_POINTS += \
+diff --git a/arch/lkl/drivers/nx2gfx.c b/arch/lkl/drivers/nx2gfx.c
+index ed0acf9..f857fba 100644
+--- a/arch/lkl/drivers/nx2gfx.c
++++ b/arch/lkl/drivers/nx2gfx.c
+@@ -28,6 +28,7 @@
+ #include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
++#include <linux/fdtable.h>
+ #include <linux/sync_file.h>
+ #include <linux/uaccess.h>
+ #include <linux/wait.h>
+@@ -57,6 +58,8 @@ u32 nx2h_buf_state(u64 id);
+ int nx2h_scr_info(struct nx2p_gfx_display *d);
+ int nx2h_scr_present(u64 id, u64 expected_ns, u64 *frame);
+ int nx2h_scr_vsync(u64 *ns, u64 *count);
++/* the last picture that was on the screen, and when; never blocks */
++int nx2h_scr_shown(u64 *frame, u64 *ns);
+ 
+ int __weak nx2h_buf_alloc(struct nx2p_gfx_buffer *b)
+ {
+@@ -92,6 +95,11 @@ int __weak nx2h_scr_vsync(u64 *ns, u64 *count)
+ 	return -ENODEV;
+ }
+ 
++int __weak nx2h_scr_shown(u64 *frame, u64 *ns)
++{
++	return -ENODEV;
++}
++
+ enum nx2gfx_op_kind {
+ 	NX2GFX_OP_ALLOC = 1,
+ 	NX2GFX_OP_FREE,
+@@ -180,6 +188,17 @@ struct nx2gfx_dev {
+ 	/* Linux-side subscriber list for /dev/nx2gfx open descriptors. */
+ 	spinlock_t clients_lock;
+ 	struct list_head clients;
++
++	/* Pictures on their way to the screen, the oldest first. */
++	spinlock_t frames_lock;
++	struct list_head frames;
++	u64 frame_context;
++};
++
++struct nx2gfx_frame {
++	struct dma_fence fence;		/* first: dma_fence_free() frees the whole */
++	struct list_head node;
++	u64 frame;
+ };
+ 
+ static struct nx2gfx_dev g_nx2gfx;
+@@ -463,6 +482,81 @@ static void nx2gfx_deliver_event(struct nx2gfx_dev *dev, const struct nx2p_gfx_e
+ 	spin_unlock_irqrestore(&dev->clients_lock, flags);
+ }
+ 
++/* ---- present fences: signalled once the host has seen the picture on the screen ---- */
++
++static const char *nx2gfx_fence_name(struct dma_fence *fence)
++{
++	return "nx2gfx";
++}
++
++static const struct dma_fence_ops nx2gfx_fence_ops = {
++	.get_driver_name = nx2gfx_fence_name,
++	.get_timeline_name = nx2gfx_fence_name,
++};
++
++static void nx2gfx_signal_frames(struct nx2gfx_dev *dev)
++{
++	struct nx2gfx_frame *f, *next;
++	unsigned long flags;
++	u64 shown = 0, ns = 0;
++	LIST_HEAD(done);
++	int n = 0;
++
++	spin_lock_irqsave(&dev->frames_lock, flags);
++	if (!list_empty(&dev->frames) && nx2h_scr_shown(&shown, &ns) == 0) {
++		list_for_each_entry_safe(f, next, &dev->frames, node) {
++			if (f->frame > shown)
++				break;
++			dma_fence_signal_timestamp_locked(&f->fence, ns_to_ktime(ns));
++			list_move_tail(&f->node, &done);
++			n++;
++		}
++	}
++	spin_unlock_irqrestore(&dev->frames_lock, flags);
++
++	list_for_each_entry_safe(f, next, &done, node) {
++		list_del(&f->node);
++		dma_fence_put(&f->fence);
++	}
++	if (n)
++		nx2gfx_vsync_adjust_want(dev, -n);
++}
++
++/* A descriptor that signals when this picture is on the screen, -1 without one. */
++static int nx2gfx_frame_fence(struct nx2gfx_dev *dev, u64 frame)
++{
++	struct nx2gfx_frame *f;
++	struct sync_file *file;
++	unsigned long flags;
++	u64 shown, ns;
++	int fd;
++
++	if (nx2h_scr_shown(&shown, &ns) < 0 || nx2gfx_ensure_vsync_worker(dev) < 0)
++		return -1;
++	f = kzalloc(sizeof(*f), GFP_KERNEL);
++	if (!f)
++		return -1;
++	f->frame = frame;
++	dma_fence_init(&f->fence, &nx2gfx_fence_ops, &dev->frames_lock, dev->frame_context, frame);
++	file = sync_file_create(&f->fence);
++	fd = file ? get_unused_fd_flags(O_CLOEXEC) : -ENOMEM;
++	if (fd < 0) {
++		nx2gfx_err("PRESENT", "no fence for picture %llu (%d)", (unsigned long long)frame, fd);
++		if (file)
++			fput(file->file);
++		dma_fence_put(&f->fence);
++		return -1;
++	}
++	spin_lock_irqsave(&dev->frames_lock, flags);
++	list_add_tail(&f->node, &dev->frames);	/* our reference goes with it */
++	spin_unlock_irqrestore(&dev->frames_lock, flags);
++	fd_install(fd, file->file);
++	/* the refresh thread runs as long as a picture is on its way */
++	nx2gfx_vsync_adjust_want(dev, 1);
++	nx2gfx_signal_frames(dev);		/* it may have been quicker than we were */
++	return fd;
++}
++
+ static irqreturn_t nx2gfx_irq_handler(int irq, void *data)
+ {
+ 	struct nx2gfx_dev *dev = data;
+@@ -494,6 +588,7 @@ static irqreturn_t nx2gfx_irq_handler(int irq, void *data)
+ 
+ 	for (i = 0; i < n_ev; i++)
+ 		nx2gfx_deliver_event(dev, &batch[i]);
++	nx2gfx_signal_frames(dev);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1034,10 +1129,12 @@ static long nx2gfx_ioctl_present(unsigned long arg)
+ 	}
+ 
+ 	pres.frame = req.u.pres.frame;
+-	pres.present_fence = -1;
++	pres.present_fence = nx2gfx_frame_fence(&g_nx2gfx, pres.frame);
+ 	pres.release_fence = -1;
+ 
+ 	if (copy_to_user((void __user *)arg, &pres, sizeof(pres))) {
++		if (pres.present_fence >= 0)
++			close_fd(pres.present_fence);
+ 		nx2gfx_err("PRESENT", "copy_to_user failed (-EFAULT)");
+ 		return -EFAULT;
+ 	}
+@@ -1176,6 +1273,9 @@ static int __init nx2gfx_init(void)
+ 	mutex_init(&dev->init_lock);
+ 	spin_lock_init(&dev->clients_lock);
+ 	INIT_LIST_HEAD(&dev->clients);
++	spin_lock_init(&dev->frames_lock);
++	INIT_LIST_HEAD(&dev->frames);
++	dev->frame_context = dma_fence_context_alloc(1);
+ 
+ 	dev->op_lock = lkl_ops->mutex_alloc(0);
+ 	dev->op_sem = lkl_ops->sem_alloc(0);

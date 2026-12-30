@@ -1,0 +1,64 @@
+nx2: the host's random numbers as a hardware generator
+
+/dev/hw_random for the phone system's prng_seeder, from which its crypto
+library starts, and a kernel whose own generator is ready at once: without it
+getrandom() blocked for the first five seconds.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 6bcbf04..a4cc5b3 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -60,7 +60,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+ 	lkl_init lkl_cleanup lkl_guest_syscall lkl_task_clone_from lkl_task_exit \
+ 	nx2h_buf_alloc nx2h_buf_free nx2h_buf_access nx2h_buf_state \
+-	nx2h_scr_info nx2h_scr_present nx2h_scr_vsync nx2h_scr_shown
++	nx2h_scr_info nx2h_scr_present nx2h_scr_vsync nx2h_scr_shown nx2h_random
+ 
+ ifeq ($(CONFIG_OUTPUT_FORMAT),elf32-i386)
+ LKL_ENTRY_POINTS += \
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index 80a557a..40f5103 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -6,3 +6,4 @@ KASAN_SANITIZE_stacktrace.o := n
+ 
+ obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o \
+ 	syscalls_32.o cpu.o init.o stacktrace.o
++obj-$(CONFIG_HW_RANDOM) += nx2rng.o
+diff --git a/arch/lkl/kernel/nx2rng.c b/arch/lkl/kernel/nx2rng.c
+new file mode 100644
+index 0000000..f3750ac
+--- /dev/null
++++ b/arch/lkl/kernel/nx2rng.c
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * The host's random numbers as a hardware generator: /dev/hw_random for the
++ * phone system's prng_seeder, and a kernel whose own generator is ready at
++ * once. Without it getrandom() blocked for the first five seconds.
++ * Project maintainer: EreCore (Dean Schroeder)
++ */
++#include <linux/hw_random.h>
++#include <linux/init.h>
++
++void nx2h_random(void *buf, size_t len);   /* the host's, host/include/nx2host.h */
++
++static int nx2_rng_read(struct hwrng *rng, void *buf, size_t max, bool wait)
++{
++	nx2h_random(buf, max);
++	return max;
++}
++
++static struct hwrng nx2_rng = {
++	.name = "nx2",
++	.read = nx2_rng_read,
++	.quality = 1000,   /* the console's generator is a cryptographic one */
++};
++
++static int __init nx2_rng_init(void)
++{
++	return hwrng_register(&nx2_rng);
++}
++device_initcall(nx2_rng_init);

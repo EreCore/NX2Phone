@@ -1,0 +1,99 @@
+
+# NX2Phone: Java on our runtime. Everything is compiled on the PC, see tools/art.
+# Project maintainer: EreCore (Dean Schroeder)
+ro.zygote=zygote64
+
+# The program itself shows the start animation, Android does not wait for it (stage/animation.c)
+debug.sf.boot_animation=false
+dalvik.vm.usejit=false
+dalvik.vm.usejitprofiles=false
+ro.dalvik.vm.enable_uffd_gc=false
+dalvik.vm.boot-image=/system/framework/boot.art
+dalvik.vm.jdwp-provider=none
+dalvik.vm.isa.arm64.variant=cortex-a76
+dalvik.vm.isa.arm64.features=default
+dalvik.vm.heapstartsize=8m
+# Objects refer to each other with 32 bits, and all processes share the one address space:
+# the heaps of all of them, 64 MiB of boot image each, have to fit below 4 GiB. A process takes
+# the place for its largest size when it starts. With 512 MiB the seventh found none.
+# Without the two options it takes it three times: for a copy of the heap in case it runs out, and
+# for large objects, which get their place one by one now.
+dalvik.vm.heapgrowthlimit=160m
+dalvik.vm.heapsize=192m
+dalvik.vm.extra-opts=-XX:DisableHSpaceCompactForOOM -XX:LargeObjectSpace=map
+dalvik.vm.heaptargetutilization=0.75
+# One process in 128 would put some of its blocks onto pages of their own, to find mistakes in
+# programs. Each is one of the 4096 pieces of memory the console has for all processes.
+libc.debug.gwp_asan.process_sampling.system_default=0
+libc.debug.gwp_asan.process_sampling.app_default=0
+dalvik.vm.heapminfree=512k
+dalvik.vm.heapmaxfree=8m
+
+# shared memory from memfd: Linux no longer has ashmem
+sys.use_memfd=true
+
+# system_server is started afresh (exec), so the class loaders that Zygote had
+# prepared for the modules' JARs are gone; this lets it make them itself. On a
+# user build it does nothing else.
+dalvik.vm.profilesystemserver=true
+
+# Apps that the user installs are translated right then, completely: nothing else makes them fast without a JIT.
+# Without the first line ART takes the compiler for 32 bits, which does not run here.
+dalvik.vm.dex2oat64.enabled=true
+dalvik.vm.dex2oat-threads=4
+dalvik.vm.background-dex2oat-threads=2
+# Install-time dex2oat needs contiguous space below 4 GiB alongside the running
+# phone. A 512 MiB reservation can stall even small installs after boot.
+dalvik.vm.dex2oat-Xmx=256m
+# Everything is translated, but only the smallest functions (getters) are copied into their callers: up to 8 units instead of
+# 32. What is mapped has to be there as a whole here, and the code gets a third smaller by that: a video app 234 -> 141 MiB,
+# a background service 113 -> 75 in each of its programs. Seven kinds of work took as long as before on the console (tests/speed).
+# The filter "space" is no way: it leaves every function above 128 units to the interpreter.
+dalvik.vm.dex2oat-flags=--inline-max-code-units=8
+pm.dexopt.install=speed
+pm.dexopt.install-fast=speed
+pm.dexopt.install-bulk=speed
+
+# nothing else is compiled on the device
+pm.dexopt.first-boot=skip
+pm.dexopt.boot-after-ota=skip
+pm.dexopt.boot-after-mainline-update=skip
+pm.dexopt.post-boot=skip
+pm.dexopt.bg-dexopt=skip
+pm.dexopt.inactive=skip
+
+# what the system gives a program before it calls it stuck: Android's own switch for slow devices.
+# Here every program is started afresh and reads its libraries from the memory card.
+ro.hw_timeout_multiplier=2
+
+# 1280x720 with the density of a phone is a phone held sideways: the dock goes to the right edge.
+# From 600 dp on (720 * 160 / 190 = 606) it is a tablet, with the dock and the three buttons below.
+ro.sf.lcd_density=190
+
+# the console has no camera: system_server leaves out the service for it
+config.disable_cameraservice=true
+
+# the package names no ringtone, only the other two
+ro.config.ringtone=Andromeda.ogg
+
+# The decoders offer themselves in the old way (HIDL) if nobody says otherwise, and its registrar does not run here.
+media.c2.hal.selection=aidl
+
+# Music at 13 of 15 instead of 5: how loud it gets is up to the console or the television, as with every game.
+ro.config.media_vol_default=13
+
+# What it is, and that nobody else answers for it. The package calls itself a Pixel Tablet with an official build.
+ro.product.product.brand=NX2Phone
+ro.product.product.manufacturer=EreCore
+ro.product.product.model=NX2Phone
+ro.product.product.name=nx2phone
+ro.product.product.device=nx2phone
+ro.product.system_ext.brand=NX2Phone
+ro.product.system_ext.manufacturer=EreCore
+ro.product.system_ext.model=NX2Phone
+ro.product.system_ext.name=nx2phone
+ro.product.system_ext.device=nx2phone
+ro.lineage.device=nx2phone
+ro.lineage.releasetype=UNOFFICIAL
+ro.lineage.version=24.0-20261223-UNOFFICIAL-nx2phone
+ro.lineage.display.version=24-20261223-UNOFFICIAL-nx2phone

@@ -1,0 +1,342 @@
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index a3a1b5c..7abf4f0 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -148,7 +148,15 @@ static __printf(2, 3) void binder_debug(int mask, const char *format, ...)
+ 		va_start(args, format);
+ 		vaf.va = &args;
+ 		vaf.fmt = format;
++#ifndef CONFIG_MMU
++		if (mask & (BINDER_DEBUG_USER_ERROR |
++			    BINDER_DEBUG_FAILED_TRANSACTION))
++			pr_warn_ratelimited("%pV", &vaf);
++		else
++			pr_info_ratelimited("%pV", &vaf);
++#else
+ 		pr_info_ratelimited("%pV", &vaf);
++#endif
+ 		va_end(args);
+ 	}
+ }
+@@ -165,7 +173,11 @@ static __printf(1, 2) void binder_user_error(const char *format, ...)
+ 		va_start(args, format);
+ 		vaf.va = &args;
+ 		vaf.fmt = format;
++#ifndef CONFIG_MMU
++		pr_warn_ratelimited("%pV", &vaf);
++#else
+ 		pr_info_ratelimited("%pV", &vaf);
++#endif
+ 		va_end(args);
+ 	}
+ 
+@@ -1793,6 +1805,10 @@ static size_t binder_get_object(struct binder_proc *proc,
+ 		return 0;
+ 
+ 	if (u) {
++#ifndef CONFIG_MMU
++		if (!binder_user_ptr_ok(u + offset, read_size))
++			return 0;
++#endif
+ 		if (copy_from_user(object, u + offset, read_size))
+ 			return 0;
+ 	} else {
+@@ -2699,6 +2715,14 @@ static int binder_translate_fd_array(struct list_head *pf_head,
+ 				  proc->pid, thread->pid);
+ 		return -EINVAL;
+ 	}
++#ifndef CONFIG_MMU
++	if (!binder_user_ptr_ok(sender_ufda_base, fd_buf_size)) {
++		binder_user_error("%d:%d BINDER_TYPE_FDA invalid ptr %pK failed %d\n",
++				  proc->pid, thread->pid, sender_ufda_base,
++				  -EFAULT);
++		return -EFAULT;
++	}
++#endif
+ 	ret = binder_add_fixup(pf_head, fda_offset, 0, fda->num_fds * sizeof(u32));
+ 	if (ret)
+ 		return ret;
+@@ -3381,7 +3405,11 @@ static void binder_transaction(struct binder_proc *proc,
+ 			: (ret == -ENOSPC) ? ": no space left"
+ 			: (ret == -ENOMEM) ? ": memory allocation failed"
+ 			: "";
+-		binder_txn_error("cannot allocate buffer%s", s);
++		binder_txn_error("%d:%d -> %d %s cannot allocate buffer (size %llu:%llu:%llu)%s err %d\n",
++				 proc->pid, thread->pid, target_proc->pid,
++				 reply ? "BC_REPLY" : "BC_TRANSACTION",
++				 (u64)tr->data_size, (u64)tr->offsets_size,
++				 (u64)extra_buffers_size, s, ret);
+ 
+ 		return_error_param = PTR_ERR(t->buffer);
+ 		return_error = return_error_param == -ESRCH ?
+@@ -4113,9 +4141,23 @@ static int binder_thread_write(struct binder_proc *proc,
+ 	while (ptr < end && thread->return_error.cmd == BR_OK) {
+ 		int ret;
+ 
++		if ((size_t)(end - ptr) < sizeof(uint32_t)) {
++			binder_user_error("%d:%d BINDER_WRITE_READ truncated cmd header (rem=%zu) failed %d\n",
++					  proc->pid, thread->pid,
++					  (size_t)(end - ptr), -EINVAL);
++			return -EINVAL;
++		}
+ 		if (get_user(cmd, (uint32_t __user *)ptr))
+ 			return -EFAULT;
+ 		ptr += sizeof(uint32_t);
++		if (_IOC_TYPE(cmd) == 'c' &&
++		    (size_t)(end - ptr) < _IOC_SIZE(cmd)) {
++			binder_user_error("%d:%d truncated command 0x%x (rem=%zu need=%u) failed %d\n",
++					  proc->pid, thread->pid, cmd,
++					  (size_t)(end - ptr), _IOC_SIZE(cmd),
++					  -EINVAL);
++			return -EINVAL;
++		}
+ 		trace_binder_command(cmd);
+ 		if (_IOC_NR(cmd) < ARRAY_SIZE(binder_stats.bc)) {
+ 			atomic_inc(&binder_stats.bc[_IOC_NR(cmd)]);
+@@ -4576,8 +4618,8 @@ static int binder_thread_write(struct binder_proc *proc,
+ 		} break;
+ 
+ 		default:
+-			pr_err("%d:%d unknown command %u\n",
+-			       proc->pid, thread->pid, cmd);
++			binder_user_error("%d:%d unknown command 0x%x failed %d\n",
++					  proc->pid, thread->pid, cmd, -EINVAL);
+ 			return -EINVAL;
+ 		}
+ 		*consumed = ptr - buffer;
+@@ -4724,6 +4766,11 @@ static int binder_thread_read(struct binder_proc *proc,
+ 	int wait_for_proc_work;
+ 
+ 	if (*consumed == 0) {
++		if (size < sizeof(uint32_t)) {
++			binder_user_error("%d:%d BINDER_WRITE_READ read_size %zu too small failed %d\n",
++					  proc->pid, thread->pid, size, -EINVAL);
++			return -EINVAL;
++		}
+ 		if (put_user(BR_NOOP, (uint32_t __user *)ptr))
+ 			return -EFAULT;
+ 		ptr += sizeof(uint32_t);
+@@ -5444,9 +5491,46 @@ static int binder_ioctl_write_read(struct file *filp, unsigned long arg,
+ 	void __user *ubuf = (void __user *)arg;
+ 	struct binder_write_read bwr;
+ 
++#ifndef CONFIG_MMU
++	if (!binder_user_ptr_ok(ubuf, sizeof(bwr))) {
++		binder_user_error("%d:%d BINDER_WRITE_READ invalid bwr ptr %pK failed %d\n",
++				  proc->pid, thread->pid, ubuf, -EFAULT);
++		return -EFAULT;
++	}
++#endif
+ 	if (copy_from_user(&bwr, ubuf, sizeof(bwr)))
+ 		return -EFAULT;
+ 
++	if (bwr.write_consumed > bwr.write_size ||
++	    bwr.read_consumed > bwr.read_size) {
++		binder_user_error("%d:%d BINDER_WRITE_READ invalid consumed/size (w=%llu/%llu r=%llu/%llu) failed %d\n",
++				  proc->pid, thread->pid,
++				  (u64)bwr.write_consumed, (u64)bwr.write_size,
++				  (u64)bwr.read_consumed, (u64)bwr.read_size,
++				  -EINVAL);
++		return -EINVAL;
++	}
++#ifndef CONFIG_MMU
++	if (bwr.write_size > 0 &&
++	    !binder_user_ptr_ok((void __user *)(uintptr_t)bwr.write_buffer,
++				bwr.write_size)) {
++		binder_user_error("%d:%d BINDER_WRITE_READ invalid write_buffer 0x%llx size %llu failed %d\n",
++				  proc->pid, thread->pid,
++				  (u64)bwr.write_buffer, (u64)bwr.write_size,
++				  -EFAULT);
++		return -EFAULT;
++	}
++	if (bwr.read_size > 0 &&
++	    !binder_user_ptr_ok((void __user *)(uintptr_t)bwr.read_buffer,
++				bwr.read_size)) {
++		binder_user_error("%d:%d BINDER_WRITE_READ invalid read_buffer 0x%llx size %llu failed %d\n",
++				  proc->pid, thread->pid,
++				  (u64)bwr.read_buffer, (u64)bwr.read_size,
++				  -EFAULT);
++		return -EFAULT;
++	}
++#endif
++
+ 	binder_debug(BINDER_DEBUG_READ_WRITE,
+ 		     "%d:%d write %lld at %016llx, read %lld at %016llx\n",
+ 		     proc->pid, thread->pid,
+@@ -5774,6 +5858,28 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 		goto err;
+ 	}
+ 
++#ifndef CONFIG_MMU
++	switch (cmd) {
++	case BINDER_SET_MAX_THREADS:
++	case BINDER_SET_CONTEXT_MGR_EXT:
++	case BINDER_VERSION:
++	case BINDER_GET_NODE_INFO_FOR_REF:
++	case BINDER_GET_NODE_DEBUG_INFO:
++	case BINDER_FREEZE:
++	case BINDER_GET_FROZEN_INFO:
++	case BINDER_ENABLE_ONEWAY_SPAM_DETECTION:
++	case BINDER_GET_EXTENDED_ERROR:
++		if (!binder_user_ptr_ok(ubuf, _IOC_SIZE(cmd))) {
++			binder_user_error("%d:%d ioctl 0x%x invalid user ptr %pK failed %d\n",
++					  proc->pid, current->pid, cmd, ubuf, -EFAULT);
++			ret = -EFAULT;
++			goto err;
++		}
++		break;
++	default:
++		break;
++	}
++#endif
+ 	switch (cmd) {
+ 	case BINDER_WRITE_READ:
+ 		ret = binder_ioctl_write_read(filp, arg, thread);
+@@ -5967,8 +6073,9 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 	if (thread)
+ 		thread->looper_need_return = false;
+ 	wait_event_interruptible(binder_user_error_wait, binder_stop_on_user_error < 2);
+-	if (ret && ret != -EINTR)
+-		pr_info("%d:%d ioctl %x %lx returned %d\n", proc->pid, current->pid, cmd, arg, ret);
++	if (ret && ret != -EINTR && ret != -EAGAIN && ret != -ERESTARTSYS)
++		binder_user_error("%d:%d ioctl 0x%x arg 0x%lx failed %d\n",
++				  proc->pid, current->pid, cmd, arg, ret);
+ err_unlocked:
+ 	trace_binder_ioctl_done(ret);
+ 	return ret;
+@@ -6035,6 +6142,77 @@ static int binder_mmap(struct file *filp, struct vm_area_struct *vma)
+ 	return binder_alloc_mmap_handler(&proc->alloc, vma);
+ }
+ 
++#ifndef CONFIG_MMU
++static unsigned int binder_mmap_capabilities(struct file *filp)
++{
++	return NOMMU_MAP_DIRECT | NOMMU_MAP_COPY | NOMMU_MAP_READ;
++}
++
++static unsigned long binder_get_unmapped_area(struct file *filp,
++					      unsigned long addr,
++					      unsigned long len,
++					      unsigned long pgoff,
++					      unsigned long flags)
++{
++	struct binder_proc *proc = filp->private_data;
++	unsigned long ret;
++
++	if (proc->tsk != current->group_leader) {
++		binder_user_error("%d:%d binder_mmap from wrong task (owner %d) failed %d\n",
++				  current->group_leader->pid, current->pid,
++				  proc->pid, -EINVAL);
++		return (unsigned long)ERR_PTR(-EINVAL);
++	}
++	if (pgoff) {
++		binder_user_error("%d:%d binder_mmap nonzero offset %lu failed %d\n",
++				  proc->pid, current->pid, pgoff, -EINVAL);
++		return (unsigned long)ERR_PTR(-EINVAL);
++	}
++	ret = binder_alloc_nommu_map(&proc->alloc, len);
++	if (IS_ERR_VALUE(ret))
++		binder_user_error("%d:%d binder_mmap len %lu failed %ld\n",
++				  proc->pid, current->pid, len, (long)ret);
++	else
++		binder_debug(BINDER_DEBUG_OPEN_CLOSE,
++			     "%s: %d %lx-%lx (%zu K)\n", __func__, proc->pid,
++			     ret, ret + proc->alloc.buffer_size,
++			     proc->alloc.buffer_size / SZ_1K);
++	return ret;
++}
++
++int binder_nommu_unmap(unsigned long addr, unsigned long len)
++{
++	struct binder_proc *proc;
++
++	if (!len || addr > ULONG_MAX - len)
++		return -EINVAL;
++
++	mutex_lock(&binder_procs_lock);
++	hlist_for_each_entry(proc, &binder_procs, proc_node) {
++		unsigned long start;
++		size_t size;
++
++		/* Enforce VM_DONTCOPY: a forked child unmapping parent's address
++		 * must never close the parent's binder mapping. */
++		if (proc->tsk != current->group_leader)
++			continue;
++		start = READ_ONCE(proc->alloc.vm_start);
++		size = READ_ONCE(proc->alloc.buffer_size);
++		if (!start || !size)
++			continue;
++		if (addr < start + size && addr + len > start) {
++			binder_debug(BINDER_DEBUG_OPEN_CLOSE,
++				     "%s: %d close vm area %lx-%lx (%zu K)\n",
++				     __func__, proc->pid, start, start + size,
++				     size / SZ_1K);
++			binder_alloc_vma_close(&proc->alloc);
++		}
++	}
++	mutex_unlock(&binder_procs_lock);
++	return 0;
++}
++#endif
++
+ static int binder_open(struct inode *nodp, struct file *filp)
+ {
+ 	struct binder_proc *proc, *itr;
+@@ -6174,6 +6352,11 @@ static int binder_release(struct inode *nodp, struct file *filp)
+ 		proc->binderfs_entry = NULL;
+ 	}
+ 
++#ifndef CONFIG_MMU
++	/* Without a kernel VMA holding a file reference, close() or process
++	 * death may reach binder_release() before any munmap notification. */
++	binder_alloc_vma_close(&proc->alloc);
++#endif
+ 	binder_defer_work(proc, BINDER_DEFERRED_RELEASE);
+ 
+ 	return 0;
+@@ -6976,6 +7159,10 @@ const struct file_operations binder_fops = {
+ 	.unlocked_ioctl = binder_ioctl,
+ 	.compat_ioctl = compat_ptr_ioctl,
+ 	.mmap = binder_mmap,
++#ifndef CONFIG_MMU
++	.get_unmapped_area = binder_get_unmapped_area,
++	.mmap_capabilities = binder_mmap_capabilities,
++#endif
+ 	.open = binder_open,
+ 	.flush = binder_flush,
+ 	.release = binder_release,
+diff --git a/drivers/android/binder_internal.h b/drivers/android/binder_internal.h
+index 342574b..1b9f854 100644
+--- a/drivers/android/binder_internal.h
++++ b/drivers/android/binder_internal.h
+@@ -590,6 +590,10 @@ void binder_add_device(struct binder_device *device);
+  */
+ void binder_remove_device(struct binder_device *device);
+ 
++#ifndef CONFIG_MMU
++int binder_nommu_unmap(unsigned long addr, unsigned long len);
++#endif
++
+ #if IS_ENABLED(CONFIG_KUNIT)
+ vm_fault_t binder_vm_fault(struct vm_fault *vmf);
+ #endif
+diff --git a/drivers/android/binderfs.c b/drivers/android/binderfs.c
+index be8e64e..72a50c1 100644
+--- a/drivers/android/binderfs.c
++++ b/drivers/android/binderfs.c
+@@ -242,6 +242,15 @@ static long binder_ctl_ioctl(struct file *file, unsigned int cmd,
+ 
+ 	switch (cmd) {
+ 	case BINDER_CTL_ADD:
++#ifndef CONFIG_MMU
++		if (!binder_user_ptr_ok(device, sizeof(device_req))) {
++			pr_warn_ratelimited("%d:%d BINDER_CTL_ADD invalid ptr %pK failed %d\n",
++					    current->group_leader->pid,
++					    current->pid, device, -EFAULT);
++			ret = -EFAULT;
++			break;
++		}
++#endif
+ 		ret = copy_from_user(&device_req, device, sizeof(device_req));
+ 		if (ret) {
+ 			ret = -EFAULT;

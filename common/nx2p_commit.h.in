@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Which commit this is. CMake makes nx2p_commit.h from it. It changes with every
+ * commit, so only the few files that name the build include it: in a header or
+ * on the command line it would have everything compiled again.
+ * Project maintainer: EreCore (Dean Schroeder)
+ */
+#ifndef NX2P_COMMIT_H
+#define NX2P_COMMIT_H
+#include "nx2p_build.h"
+#define NX2P_COMMIT "@NX2P_COMMIT@"          /* 8 hex digits, "-dirty" appended if the tree was changed */
+#define NX2P_BUILD_TIME "@NX2P_BUILD_TIME@"  /* of the commit, UTC: the same source gives the same file */
+#define NX2P_BUILD_ID NX2P_VERSION "+" NX2P_COMMIT
+#endif

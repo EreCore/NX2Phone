@@ -1,0 +1,241 @@
+nx2: files in memory carry attributes, and the file system has a size
+
+Without an MMU tmpfs is ramfs, which knows no attributes and says that it has
+no space at all. On the phone /data is one for now: installd and the package
+manager mark folders with user.* attributes and delete what they cannot mark,
+and programs ask how much space is free. The way of tmpfs (mm/shmem.c): an
+inode with a list of its own, and the memory of the machine as size.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/fs/ramfs/file-lkl.c b/fs/ramfs/file-lkl.c
+index ba28b08..bd1b34b 100644
+--- a/fs/ramfs/file-lkl.c
++++ b/fs/ramfs/file-lkl.c
+@@ -25,4 +25,5 @@ const struct file_operations ramfs_file_operations = {
+ const struct inode_operations ramfs_file_inode_operations = {
+ 	.setattr	= simple_setattr,
+ 	.getattr	= simple_getattr,
++	.listxattr	= ramfs_listxattr,
+ };
+diff --git a/fs/ramfs/file-mmu.c b/fs/ramfs/file-mmu.c
+index b11f5b2..45a5528 100644
+--- a/fs/ramfs/file-mmu.c
++++ b/fs/ramfs/file-mmu.c
+@@ -52,4 +52,5 @@ const struct file_operations ramfs_file_operations = {
+ const struct inode_operations ramfs_file_inode_operations = {
+ 	.setattr	= simple_setattr,
+ 	.getattr	= simple_getattr,
++	.listxattr	= ramfs_listxattr,
+ };
+diff --git a/fs/ramfs/file-nommu.c b/fs/ramfs/file-nommu.c
+index 77b8ca2..606eb6b 100644
+--- a/fs/ramfs/file-nommu.c
++++ b/fs/ramfs/file-nommu.c
+@@ -51,6 +51,7 @@ const struct file_operations ramfs_file_operations = {
+ const struct inode_operations ramfs_file_inode_operations = {
+ 	.setattr		= ramfs_nommu_setattr,
+ 	.getattr		= simple_getattr,
++	.listxattr		= ramfs_listxattr,
+ };
+ 
+ /*****************************************************************************/
+diff --git a/fs/ramfs/inode.c b/fs/ramfs/inode.c
+index bb690db..b2f290f 100644
+--- a/fs/ramfs/inode.c
++++ b/fs/ramfs/inode.c
+@@ -39,6 +39,9 @@
+ #include <linux/fs_context.h>
+ #include <linux/fs_parser.h>
+ #include <linux/seq_file.h>
++#include <linux/statfs.h>
++#include <linux/mm.h>
++#include <linux/xattr.h>
+ #include "internal.h"
+ 
+ struct ramfs_mount_opts {
+@@ -53,6 +56,20 @@ struct ramfs_fs_info {
+ 
+ static const struct super_operations ramfs_ops;
+ static const struct inode_operations ramfs_dir_inode_operations;
++static const struct inode_operations ramfs_symlink_inode_operations;
++
++/* An inode with room for attributes, as tmpfs has it (mm/shmem.c). */
++struct ramfs_inode {
++	struct simple_xattrs xattrs;
++	struct inode vfs_inode;
++};
++
++static struct kmem_cache *ramfs_inode_cache;
++
++static struct ramfs_inode *RAMFS_I(struct inode *inode)
++{
++	return container_of(inode, struct ramfs_inode, vfs_inode);
++}
+ 
+ struct inode *ramfs_get_inode(struct super_block *sb,
+ 				const struct inode *dir, umode_t mode, dev_t dev)
+@@ -82,7 +99,7 @@ struct inode *ramfs_get_inode(struct super_block *sb,
+ 			inc_nlink(inode);
+ 			break;
+ 		case S_IFLNK:
+-			inode->i_op = &page_symlink_inode_operations;
++			inode->i_op = &ramfs_symlink_inode_operations;
+ 			inode_nohighmem(inode);
+ 			break;
+ 		}
+@@ -199,8 +216,72 @@ static const struct inode_operations ramfs_dir_inode_operations = {
+ 	.mknod		= ramfs_mknod,
+ 	.rename		= simple_rename,
+ 	.tmpfile	= ramfs_tmpfile,
++	.listxattr	= ramfs_listxattr,
++};
++
++static const struct inode_operations ramfs_symlink_inode_operations = {
++	.get_link	= page_get_link,
++	.listxattr	= ramfs_listxattr,
++};
++
++ssize_t ramfs_listxattr(struct dentry *dentry, char *buffer, size_t size)
++{
++	struct inode *inode = d_inode(dentry);
++
++	return simple_xattr_list(inode, &RAMFS_I(inode)->xattrs, buffer, size);
++}
++
++static int ramfs_xattr_get(const struct xattr_handler *handler,
++			   struct dentry *unused, struct inode *inode,
++			   const char *name, void *buffer, size_t size)
++{
++	return simple_xattr_get(&RAMFS_I(inode)->xattrs,
++				xattr_full_name(handler, name), buffer, size);
++}
++
++static int ramfs_xattr_set(const struct xattr_handler *handler,
++			   struct mnt_idmap *idmap, struct dentry *unused,
++			   struct inode *inode, const char *name,
++			   const void *value, size_t size, int flags)
++{
++	struct simple_xattr *old;
++
++	old = simple_xattr_set(&RAMFS_I(inode)->xattrs,
++			       xattr_full_name(handler, name), value, size,
++			       flags);
++	if (IS_ERR(old))
++		return PTR_ERR(old);
++	simple_xattr_free(old);
++	inode_set_ctime_current(inode);
++	return 0;
++}
++
++#define RAMFS_XATTR(n) \
++static const struct xattr_handler ramfs_xattr_##n = { \
++	.prefix = #n ".", .get = ramfs_xattr_get, .set = ramfs_xattr_set, \
++}
++RAMFS_XATTR(security);
++RAMFS_XATTR(trusted);
++RAMFS_XATTR(user);
++
++static const struct xattr_handler * const ramfs_xattr_handlers[] = {
++	&ramfs_xattr_security,
++	&ramfs_xattr_trusted,
++	&ramfs_xattr_user,
++	NULL
+ };
+ 
++/* Programs ask for the free space before they write: it is that of memory. */
++static int ramfs_statfs(struct dentry *dentry, struct kstatfs *buf)
++{
++	int err = simple_statfs(dentry, buf);
++
++	buf->f_blocks = totalram_pages();
++	buf->f_bfree = buf->f_bavail = max(si_mem_available(), 0L);
++	buf->f_files = buf->f_ffree = buf->f_blocks;
++	return err;
++}
++
+ /*
+  * Display the mount options in /proc/mounts.
+  */
+@@ -213,22 +294,44 @@ static int ramfs_show_options(struct seq_file *m, struct dentry *root)
+ 	return 0;
+ }
+ 
+-#if defined(CONFIG_LKL) && !defined(CONFIG_SHMEM)
++static struct inode *ramfs_alloc_inode(struct super_block *sb)
++{
++	struct ramfs_inode *ri = alloc_inode_sb(sb, ramfs_inode_cache, GFP_KERNEL);
++
++	if (!ri)
++		return NULL;
++	simple_xattrs_init(&ri->xattrs);
++	return &ri->vfs_inode;
++}
++
++static void ramfs_evict_inode(struct inode *inode)
++{
++	truncate_inode_pages_final(&inode->i_data);
++	clear_inode(inode);
++	simple_xattrs_free(&RAMFS_I(inode)->xattrs, NULL);
++}
++
+ static void ramfs_free_inode(struct inode *inode)
+ {
++#if defined(CONFIG_LKL) && !defined(CONFIG_SHMEM)
+ 	/* Only memfd_create gives regular ramfs inodes private seal storage.
+ 	 * i_fop shares its slot with free_inode and is no longer available. */
+ 	if (inode->i_op == &ramfs_file_inode_operations)
+ 		kfree(inode->i_private);
+-	free_inode_nonrcu(inode);
+-}
+ #endif
++	kmem_cache_free(ramfs_inode_cache, RAMFS_I(inode));
++}
++
++static void ramfs_inode_once(void *p)
++{
++	inode_init_once(&((struct ramfs_inode *)p)->vfs_inode);
++}
+ 
+ static const struct super_operations ramfs_ops = {
+-#if defined(CONFIG_LKL) && !defined(CONFIG_SHMEM)
++	.alloc_inode	= ramfs_alloc_inode,
++	.evict_inode	= ramfs_evict_inode,
+ 	.free_inode	= ramfs_free_inode,
+-#endif
+-	.statfs		= simple_statfs,
++	.statfs		= ramfs_statfs,
+ 	.drop_inode	= inode_just_drop,
+ 	.show_options	= ramfs_show_options,
+ };
+@@ -283,6 +386,7 @@ static int ramfs_fill_super(struct super_block *sb, struct fs_context *fc)
+ 	sb->s_blocksize_bits	= PAGE_SHIFT;
+ 	sb->s_magic		= RAMFS_MAGIC;
+ 	sb->s_op		= &ramfs_ops;
++	sb->s_xattr		= ramfs_xattr_handlers;
+ 	sb->s_d_flags		= DCACHE_DONTCACHE;
+ 	sb->s_time_gran		= 1;
+ 
+@@ -314,6 +418,14 @@ int ramfs_init_fs_context(struct fs_context *fc)
+ {
+ 	struct ramfs_fs_info *fsi;
+ 
++	/* The first mount is that of shmem_init(), before there is a second
++	 * task and long before initcalls. */
++	if (!ramfs_inode_cache)
++		ramfs_inode_cache = kmem_cache_create("ramfs_inode_cache",
++				sizeof(struct ramfs_inode), 0,
++				SLAB_RECLAIM_ACCOUNT | SLAB_ACCOUNT | SLAB_PANIC,
++				ramfs_inode_once);
++
+ 	fsi = kzalloc(sizeof(*fsi), GFP_KERNEL);
+ 	if (!fsi)
+ 		return -ENOMEM;
+diff --git a/fs/ramfs/internal.h b/fs/ramfs/internal.h
+index 3257fc1..6d8b71f 100644
+--- a/fs/ramfs/internal.h
++++ b/fs/ramfs/internal.h
+@@ -7,3 +7,4 @@
+ 
+ 
+ extern const struct inode_operations ramfs_file_inode_operations;
++ssize_t ramfs_listxattr(struct dentry *dentry, char *buffer, size_t size);

@@ -1,0 +1,551 @@
+diff --git a/drivers/android/Kconfig b/drivers/android/Kconfig
+index e2e402c..9bd8adf 100644
+--- a/drivers/android/Kconfig
++++ b/drivers/android/Kconfig
+@@ -3,7 +3,6 @@ menu "Android"
+ 
+ config ANDROID_BINDER_IPC
+ 	bool "Android Binder IPC Driver"
+-	depends on MMU
+ 	depends on NET
+ 	default n
+ 	help
+diff --git a/drivers/android/binder_alloc.c b/drivers/android/binder_alloc.c
+index 979c96b..6f4d2c6 100644
+--- a/drivers/android/binder_alloc.c
++++ b/drivers/android/binder_alloc.c
+@@ -27,7 +27,9 @@
+ #include "binder_alloc.h"
+ #include "binder_trace.h"
+ 
++#ifdef CONFIG_MMU
+ static struct list_lru binder_freelist;
++#endif
+ 
+ static DEFINE_MUTEX(binder_alloc_mmap_lock);
+ 
+@@ -42,11 +44,23 @@ static uint32_t binder_alloc_debug_mask = BINDER_DEBUG_USER_ERROR;
+ module_param_named(debug_mask, binder_alloc_debug_mask,
+ 		   uint, 0644);
+ 
++#ifndef CONFIG_MMU
++#define binder_alloc_debug(mask, x...) \
++	do { \
++		if (binder_alloc_debug_mask & (mask)) { \
++			if ((mask) & BINDER_DEBUG_USER_ERROR) \
++				pr_warn_ratelimited(x); \
++			else \
++				pr_info_ratelimited(x); \
++		} \
++	} while (0)
++#else
+ #define binder_alloc_debug(mask, x...) \
+ 	do { \
+ 		if (binder_alloc_debug_mask & mask) \
+ 			pr_info_ratelimited(x); \
+ 	} while (0)
++#endif
+ 
+ static struct binder_buffer *binder_buffer_next(struct binder_buffer *buffer)
+ {
+@@ -173,6 +187,20 @@ struct binder_buffer *binder_alloc_prepare_to_free(struct binder_alloc *alloc,
+ 	return binder_alloc_prepare_to_free_locked(alloc, user_ptr);
+ }
+ 
++static inline
++void binder_alloc_set_mapped(struct binder_alloc *alloc, bool state)
++{
++	/* pairs with smp_load_acquire in binder_alloc_is_mapped() */
++	smp_store_release(&alloc->mapped, state);
++}
++
++static inline bool binder_alloc_is_mapped(struct binder_alloc *alloc)
++{
++	/* pairs with smp_store_release in binder_alloc_set_mapped() */
++	return smp_load_acquire(&alloc->mapped);
++}
++
++#ifdef CONFIG_MMU
+ static inline void
+ binder_set_installed_page(struct binder_alloc *alloc,
+ 			  unsigned long index,
+@@ -218,19 +246,6 @@ static void binder_lru_freelist_add(struct binder_alloc *alloc,
+ 	}
+ }
+ 
+-static inline
+-void binder_alloc_set_mapped(struct binder_alloc *alloc, bool state)
+-{
+-	/* pairs with smp_load_acquire in binder_alloc_is_mapped() */
+-	smp_store_release(&alloc->mapped, state);
+-}
+-
+-static inline bool binder_alloc_is_mapped(struct binder_alloc *alloc)
+-{
+-	/* pairs with smp_store_release in binder_alloc_set_mapped() */
+-	return smp_load_acquire(&alloc->mapped);
+-}
+-
+ static struct page *binder_page_lookup(struct binder_alloc *alloc,
+ 				       unsigned long addr)
+ {
+@@ -421,6 +436,32 @@ static void binder_lru_freelist_del(struct binder_alloc *alloc,
+ 			alloc->pages_high = index + 1;
+ 	}
+ }
++#else /* !CONFIG_MMU */
++static inline void binder_lru_freelist_add(struct binder_alloc *alloc,
++					   unsigned long start,
++					   unsigned long end)
++{
++}
++
++static inline void binder_lru_freelist_del(struct binder_alloc *alloc,
++					   unsigned long start,
++					   unsigned long end)
++{
++	if (end > alloc->vm_start) {
++		size_t high = (end - alloc->vm_start) / PAGE_SIZE;
++
++		if (high > alloc->pages_high)
++			alloc->pages_high = high;
++	}
++}
++
++static inline int binder_install_buffer_pages(struct binder_alloc *alloc,
++					      struct binder_buffer *buffer,
++					      size_t size)
++{
++	return 0;
++}
++#endif /* CONFIG_MMU */
+ 
+ static void debug_no_space_locked(struct binder_alloc *alloc)
+ {
+@@ -657,8 +698,8 @@ struct binder_buffer *binder_alloc_new_buf(struct binder_alloc *alloc,
+ 	/* Check binder_alloc is fully initialized */
+ 	if (!binder_alloc_is_mapped(alloc)) {
+ 		binder_alloc_debug(BINDER_DEBUG_USER_ERROR,
+-				   "%d: binder_alloc_buf, no vma\n",
+-				   alloc->pid);
++				   "%d:%d binder_alloc_buf, no vma (err=%d)\n",
++				   alloc->pid, current->pid, -ESRCH);
+ 		return ERR_PTR(-ESRCH);
+ 	}
+ 
+@@ -687,6 +728,15 @@ struct binder_buffer *binder_alloc_new_buf(struct binder_alloc *alloc,
+ 	buffer->offsets_size = offsets_size;
+ 	buffer->extra_buffers_size = extra_buffers_size;
+ 	buffer->pid = current->tgid;
++#ifndef CONFIG_MMU
++	{
++		size_t high = PAGE_ALIGN(buffer->user_data + size -
++					 alloc->vm_start) / PAGE_SIZE;
++
++		if (high > alloc->pages_high)
++			alloc->pages_high = high;
++	}
++#endif
+ 	mutex_unlock(&alloc->mutex);
+ 
+ 	ret = binder_install_buffer_pages(alloc, buffer, size);
+@@ -808,6 +858,7 @@ static void binder_free_buf_locked(struct binder_alloc *alloc,
+  *
+  * Return: struct page
+  */
++#ifdef CONFIG_MMU
+ static struct page *binder_alloc_get_page(struct binder_alloc *alloc,
+ 					  struct binder_buffer *buffer,
+ 					  binder_size_t buffer_offset,
+@@ -849,6 +900,15 @@ static void binder_alloc_clear_buf(struct binder_alloc *alloc,
+ 		buffer_offset += size;
+ 	}
+ }
++#else /* !CONFIG_MMU */
++static void binder_alloc_clear_buf(struct binder_alloc *alloc,
++				   struct binder_buffer *buffer)
++{
++	size_t bytes = binder_alloc_buffer_size(alloc, buffer);
++
++	memset((void *)buffer->user_data, 0, bytes);
++}
++#endif /* CONFIG_MMU */
+ 
+ /**
+  * binder_alloc_free_buf() - free a binder buffer
+@@ -891,6 +951,7 @@ EXPORT_SYMBOL_IF_KUNIT(binder_alloc_free_buf);
+  *      -EBUSY = address space already mapped
+  *      -ENOMEM = failed to map memory to given address space
+  */
++#ifdef CONFIG_MMU
+ int binder_alloc_mmap_handler(struct binder_alloc *alloc,
+ 			      struct vm_area_struct *vma)
+ {
+@@ -1029,6 +1090,157 @@ void binder_alloc_deferred_release(struct binder_alloc *alloc)
+ 		     __func__, alloc->pid, buffers, page_count);
+ }
+ EXPORT_SYMBOL_IF_KUNIT(binder_alloc_deferred_release);
++#else /* !CONFIG_MMU */
++/*
++ * Allocate one contiguous, zeroed receive buffer for a binder_proc on NOMMU.
++ * The kernel, runtime, and guest share one flat address space, so the kernel
++ * pointer is also the guest address returned by mmap()/nx2_dev_map. The block
++ * stays live until binder_alloc_deferred_release() runs when both the file
++ * and all cross-process references are gone.
++ */
++unsigned long binder_alloc_nommu_map(struct binder_alloc *alloc, size_t size)
++{
++	struct binder_buffer *buffer;
++	const char *failure_string;
++	size_t max_size = min_t(size_t, SZ_4M, PAGE_SIZE << MAX_PAGE_ORDER);
++	void *buf;
++	int ret;
++
++	if (!size || size > SIZE_MAX - (PAGE_SIZE - 1)) {
++		ret = -EINVAL;
++		failure_string = "invalid size";
++		goto err_invalid_size;
++	}
++	size = min_t(size_t, PAGE_ALIGN(size), max_size);
++
++	mutex_lock(&binder_alloc_mmap_lock);
++	if (alloc->buffer_size) {
++		ret = -EBUSY;
++		failure_string = "already mapped";
++		goto err_already_mapped;
++	}
++	alloc->buffer_size = size;
++	mutex_unlock(&binder_alloc_mmap_lock);
++
++	buf = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO);
++	if (!buf) {
++		ret = -ENOMEM;
++		failure_string = "alloc buffer memory";
++		goto err_alloc_mem_failed;
++	}
++
++	buffer = kzalloc(sizeof(*buffer), GFP_KERNEL);
++	if (!buffer) {
++		ret = -ENOMEM;
++		failure_string = "alloc buffer struct";
++		goto err_alloc_buf_struct_failed;
++	}
++
++	mutex_lock(&alloc->mutex);
++	alloc->buffer = buf;
++	alloc->vm_start = (unsigned long)buf;
++	buffer->user_data = alloc->vm_start;
++	list_add(&buffer->entry, &alloc->buffers);
++	buffer->free = 1;
++	binder_insert_free_buffer(alloc, buffer);
++	alloc->free_async_space = alloc->buffer_size / 2;
++	mutex_unlock(&alloc->mutex);
++
++	/* Signal binder_alloc is fully initialized */
++	binder_alloc_set_mapped(alloc, true);
++
++	return alloc->vm_start;
++
++err_alloc_buf_struct_failed:
++	free_pages_exact(buf, size);
++err_alloc_mem_failed:
++	mutex_lock(&binder_alloc_mmap_lock);
++	alloc->buffer_size = 0;
++err_already_mapped:
++	mutex_unlock(&binder_alloc_mmap_lock);
++err_invalid_size:
++	binder_alloc_debug(BINDER_DEBUG_USER_ERROR,
++			   "%s: %d:%d size %zu %s failed %d\n", __func__,
++			   alloc->pid, current->pid, size,
++			   failure_string, ret);
++	return (unsigned long)ERR_PTR(ret);
++}
++
++int binder_alloc_mmap_handler(struct binder_alloc *alloc,
++			      struct vm_area_struct *vma)
++{
++	unsigned long addr;
++
++	/* Standard NOMMU do_mmap() already invoked get_unmapped_area(). */
++	if (binder_alloc_is_mapped(alloc) &&
++	    vma->vm_start == alloc->vm_start &&
++	    alloc->buffer_size) {
++		if (vma->vm_end - vma->vm_start > alloc->buffer_size)
++			vma->vm_end = vma->vm_start + alloc->buffer_size;
++		return 0;
++	}
++
++	addr = binder_alloc_nommu_map(alloc, vma->vm_end - vma->vm_start);
++	if (IS_ERR_VALUE(addr))
++		return (int)(long)addr;
++	vma->vm_start = addr;
++	vma->vm_end = addr + alloc->buffer_size;
++	return 0;
++}
++EXPORT_SYMBOL_IF_KUNIT(binder_alloc_mmap_handler);
++
++void binder_alloc_deferred_release(struct binder_alloc *alloc)
++{
++	struct rb_node *n;
++	int buffers = 0;
++	struct binder_buffer *buffer;
++	void *buf;
++	size_t buf_size;
++
++	mutex_lock(&alloc->mutex);
++	binder_alloc_set_mapped(alloc, false);
++
++	while ((n = rb_first(&alloc->allocated_buffers))) {
++		buffer = rb_entry(n, struct binder_buffer, rb_node);
++
++		/* Transaction should already have been freed */
++		BUG_ON(buffer->transaction);
++
++		if (buffer->clear_on_free) {
++			binder_alloc_clear_buf(alloc, buffer);
++			buffer->clear_on_free = false;
++		}
++		binder_free_buf_locked(alloc, buffer);
++		buffers++;
++	}
++
++	while (!list_empty(&alloc->buffers)) {
++		buffer = list_first_entry(&alloc->buffers,
++					  struct binder_buffer, entry);
++		WARN_ON(!buffer->free);
++
++		list_del(&buffer->entry);
++		WARN_ON_ONCE(!list_empty(&alloc->buffers));
++		kfree(buffer);
++	}
++
++	buf = alloc->buffer;
++	buf_size = alloc->buffer_size;
++	alloc->buffer = NULL;
++	alloc->vm_start = 0;
++	alloc->buffer_size = 0;
++	mutex_unlock(&alloc->mutex);
++
++	if (buf && buf_size)
++		free_pages_exact(buf, buf_size);
++
++	binder_alloc_debug(BINDER_DEBUG_OPEN_CLOSE,
++			   "%s: %d buffers %d, pages %zu\n",
++			   __func__, alloc->pid, buffers,
++			   buf_size / PAGE_SIZE);
++}
++EXPORT_SYMBOL_IF_KUNIT(binder_alloc_deferred_release);
++#endif /* CONFIG_MMU */
+ 
+ /**
+  * binder_alloc_print_allocated() - print buffer info
+@@ -1064,6 +1276,7 @@ void binder_alloc_print_allocated(struct seq_file *m,
+ void binder_alloc_print_pages(struct seq_file *m,
+ 			      struct binder_alloc *alloc)
+ {
++#ifdef CONFIG_MMU
+ 	struct page *page;
+ 	int i;
+ 	int active = 0;
+@@ -1089,6 +1302,29 @@ void binder_alloc_print_pages(struct seq_file *m,
+ 	mutex_unlock(&alloc->mutex);
+ 	seq_printf(m, "  pages: %d:%d:%d\n", active, lru, free);
+ 	seq_printf(m, "  pages high watermark: %zu\n", alloc->pages_high);
++#else
++	size_t active = 0;
++	size_t free = 0;
++
++	mutex_lock(&alloc->mutex);
++	if (binder_alloc_is_mapped(alloc) && alloc->buffer_size) {
++		struct rb_node *n;
++		size_t total = alloc->buffer_size / PAGE_SIZE;
++		size_t used_bytes = 0;
++
++		for (n = rb_first(&alloc->allocated_buffers); n; n = rb_next(n)) {
++			struct binder_buffer *buf =
++				rb_entry(n, struct binder_buffer, rb_node);
++
++			used_bytes += binder_alloc_buffer_size(alloc, buf);
++		}
++		active = DIV_ROUND_UP(used_bytes, PAGE_SIZE);
++		free = total > active ? total - active : 0;
++	}
++	mutex_unlock(&alloc->mutex);
++	seq_printf(m, "  pages: %zu:0:%zu\n", active, free);
++	seq_printf(m, "  pages high watermark: %zu\n", alloc->pages_high);
++#endif
+ }
+ 
+ /**
+@@ -1132,6 +1368,7 @@ EXPORT_SYMBOL_IF_KUNIT(binder_alloc_vma_close);
+  * Called from list_lru_walk() in binder_shrink_scan() to free
+  * up pages when the system is under memory pressure.
+  */
++#ifdef CONFIG_MMU
+ enum lru_status binder_alloc_free_page(struct list_head *item,
+ 				       struct list_lru_one *lru,
+ 				       void *cb_arg)
+@@ -1281,6 +1518,30 @@ void binder_alloc_shrinker_exit(void)
+ 	shrinker_free(binder_shrinker);
+ 	list_lru_destroy(&binder_freelist);
+ }
++#else /* !CONFIG_MMU */
++VISIBLE_IF_KUNIT void __binder_alloc_init(struct binder_alloc *alloc,
++					  struct list_lru *freelist)
++{
++	alloc->pid = current->group_leader->pid;
++	mutex_init(&alloc->mutex);
++	INIT_LIST_HEAD(&alloc->buffers);
++}
++EXPORT_SYMBOL_IF_KUNIT(__binder_alloc_init);
++
++void binder_alloc_init(struct binder_alloc *alloc)
++{
++	__binder_alloc_init(alloc, NULL);
++}
++
++int binder_alloc_shrinker_init(void)
++{
++	return 0;
++}
++
++void binder_alloc_shrinker_exit(void)
++{
++}
++#endif /* CONFIG_MMU */
+ 
+ /**
+  * check_buffer() - verify that buffer/offset is safe to access
+@@ -1336,6 +1597,7 @@ binder_alloc_copy_user_to_buffer(struct binder_alloc *alloc,
+ 	if (!check_buffer(alloc, buffer, buffer_offset, bytes))
+ 		return bytes;
+ 
++#ifdef CONFIG_MMU
+ 	while (bytes) {
+ 		unsigned long size;
+ 		unsigned long ret;
+@@ -1356,6 +1618,14 @@ binder_alloc_copy_user_to_buffer(struct binder_alloc *alloc,
+ 		buffer_offset += size;
+ 	}
+ 	return 0;
++#else
++	if (!bytes)
++		return 0;
++	if (!binder_user_ptr_ok(from, bytes))
++		return bytes;
++	return copy_from_user((void *)(buffer->user_data + buffer_offset),
++			      from, bytes);
++#endif
+ }
+ 
+ static int binder_alloc_do_buffer_copy(struct binder_alloc *alloc,
+@@ -1369,6 +1639,7 @@ static int binder_alloc_do_buffer_copy(struct binder_alloc *alloc,
+ 	if (!check_buffer(alloc, buffer, buffer_offset, bytes))
+ 		return -EINVAL;
+ 
++#ifdef CONFIG_MMU
+ 	while (bytes) {
+ 		unsigned long size;
+ 		struct page *page;
+@@ -1386,6 +1657,16 @@ static int binder_alloc_do_buffer_copy(struct binder_alloc *alloc,
+ 		ptr = ptr + size;
+ 		buffer_offset += size;
+ 	}
++#else
++	if (bytes) {
++		void *kptr = (void *)(buffer->user_data + buffer_offset);
++
++		if (to_buffer)
++			memcpy(kptr, ptr, bytes);
++		else
++			memcpy(ptr, kptr, bytes);
++	}
++#endif
+ 	return 0;
+ }
+ 
+diff --git a/drivers/android/binder_alloc.h b/drivers/android/binder_alloc.h
+index d6f1f6f..8f5d732 100644
+--- a/drivers/android/binder_alloc.h
++++ b/drivers/android/binder_alloc.h
+@@ -12,6 +12,7 @@
+ #include <linux/rtmutex.h>
+ #include <linux/vmalloc.h>
+ #include <linux/slab.h>
++#include <linux/sizes.h>
+ #include <linux/list_lru.h>
+ #include <uapi/linux/android/binder.h>
+ 
+@@ -57,6 +58,7 @@ struct binder_buffer {
+ 	int pid;
+ };
+ 
++#ifdef CONFIG_MMU
+ /**
+  * struct binder_shrinker_mdata - binder metadata used to reclaim pages
+  * @lru:         LRU entry in binder_freelist
+@@ -77,6 +79,29 @@ static inline struct list_head *page_to_lru(struct page *p)
+ 
+ 	return &mdata->lru;
+ }
++#else
++/*
++ * On NOMMU kernels generic access_ok() always returns true and uaccess
++ * copies with plain memcpy(). Reject NULL, low-page (< 64 KiB), wrapping,
++ * and non-canonical 64-bit pointers before dereferencing.
++ */
++static inline bool binder_user_ptr_ok(const void __user *ptr, size_t size)
++{
++	unsigned long addr = (unsigned long)ptr;
++
++	if (!size)
++		return true;
++	if (addr < SZ_64K)
++		return false;
++	if (addr > ULONG_MAX - size)
++		return false;
++#if BITS_PER_LONG == 64
++	if (addr + size > (1UL << 48))
++		return false;
++#endif
++	return true;
++}
++#endif
+ 
+ /**
+  * struct binder_alloc - per-binder proc state for binder allocator
+@@ -106,14 +131,20 @@ static inline struct list_head *page_to_lru(struct page *p)
+  */
+ struct binder_alloc {
+ 	struct mutex mutex;
++#ifdef CONFIG_MMU
+ 	struct mm_struct *mm;
++#else
++	void *buffer;
++#endif
+ 	unsigned long vm_start;
+ 	struct list_head buffers;
+ 	struct rb_root free_buffers;
+ 	struct rb_root allocated_buffers;
+ 	size_t free_async_space;
++#ifdef CONFIG_MMU
+ 	struct page **pages;
+ 	struct list_lru *freelist;
++#endif
+ 	size_t buffer_size;
+ 	int pid;
+ 	size_t pages_high;
+@@ -121,9 +152,13 @@ struct binder_alloc {
+ 	bool oneway_spam_detected;
+ };
+ 
++#ifdef CONFIG_MMU
+ enum lru_status binder_alloc_free_page(struct list_head *item,
+ 				       struct list_lru_one *lru,
+ 				       void *cb_arg);
++#else
++unsigned long binder_alloc_nommu_map(struct binder_alloc *alloc, size_t size);
++#endif
+ struct binder_buffer *binder_alloc_new_buf(struct binder_alloc *alloc,
+ 					   size_t data_size,
+ 					   size_t offsets_size,

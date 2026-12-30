@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Nodes of our own kernel. ueventd reads /system/etc/ueventd.rc, whose first
+# line imports this file.
+# Project maintainer: EreCore (Dean Schroeder)
+
+# picture buffers and the screen (common/nx2p_gfx.h): SurfaceFlinger and the
+# composer are uid system, the boot animation is graphics, later every app
+/dev/nx2gfx               0666   root       graphics
+
+# where our EGL driver gets its fences from, in every program that draws: with
+# the rights of the kernel (root only) no picture reaches the screen
+/dev/sw_sync              0666   root       graphics
+
+# the clock the kernel gets from the host
+/dev/rtc0                 0640   system     system

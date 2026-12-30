@@ -1,0 +1,66 @@
+# Small disk: command line and init, without Java, without a picture.
+# Project maintainer: EreCore (Dean Schroeder)
+#
+# disk.py works out which libraries the programs link. Here are only the programs
+# themselves, data files and decisions. The commands are explained in disk.py.
+size 256
+
+# --- root: mount points and links as in the image
+file /apex /bootstrap-apex /config /data /data_mirror /debug_ramdisk /dev /linkerconfig /metadata /mnt /odm /oem  # mount points that init and vold expect
+file /postinstall /proc /second_stage_resources /storage /sys /system_dlkm /system_ext /tmp /vendor /vendor_dlkm /odm_dlkm  # mount points
+file /adb_keys /bin /bugreports /cache /d /etc /init /sdcard  # links of the root, some point to something only while it runs
+file /odm/** /odm_dlkm/** /vendor_dlkm/**  # links to /vendor, as in the image
+file /system/product /system/system_ext /system/vendor  # links between the partitions
+file /init.environ.rc  # sets PATH, ANDROID_ROOT, BOOTCLASSPATH, included by init.rc
+
+# --- loader and bionic
+program /apex/com.android.runtime/bin/linker64  # interpreter of each program, can also be called directly
+program /system/bin/linker64 /system/bin/bootstrap/linker64  # the second one belongs to init and servicemanager
+module com.android.runtime  # bionic, loader, linkerconfig, crash_dump64
+module com.android.tzdata  # localtime() in bionic reads /apex/com.android.tzdata/etc/tz/tzdata
+file /system/usr/share/zoneinfo/**  # second place for the same data
+load libnetd_client.so  # bionic NetdClient.cpp:48 loads it in each process before main() begins
+
+# --- command line
+program /system/bin/sh /system/bin/toybox /system/bin/toolbox  # shell and the usual commands
+links /system/bin  # ls, cat, mount ... point to toybox and toolbox
+file /system/etc/mkshrc  # defaults of the shell
+program /system/bin/ldd  # shows what the loader finds: a cross-check of this selection
+
+# --- init and the first services
+program /system/bin/init  # also as ueventd (link)
+program /system/bin/servicemanager /system/bin/logd /system/bin/logcat /system/bin/auditctl  # logd.rc calls auditctl
+program /system/bin/service /system/bin/dumpsys /system/bin/cmd  # check binder from the command line
+program /system/bin/secilc  # init compiles the SELinux policy with it if no finished one fits
+file /system/bin/ueventd  # the same init under another name
+file /system/build.prop /system_ext/etc/build.prop /product/etc/build.prop  # init: PropertyLoadBootDefaults
+file /system/etc/init/hw/**  # init.rc and what it includes
+services /system/etc/init /system_ext/etc/init /product/etc/init  # only services whose programs are there
+file /system/etc/ueventd.rc  # device nodes and their rights
+file /system/etc/selinux/** /system_ext/etc/selinux/** /product/etc/selinux/**  # policy, labels for files, properties and services
+file /system/etc/cgroups.json /system/etc/task_profiles.json /system/etc/task_profiles/**  # libprocessgroup, each start of a service
+file /system/etc/vintf/** /system_ext/etc/vintf/** /product/etc/vintf/**  # libvintf in servicemanager
+file /system/etc/linker.config.pb /product/etc/linker.config.pb /system/etc/public.libraries.txt  # linkerconfig
+file /system/etc/llndk.libraries.txt /system/etc/sanitizer.libraries.txt  # linkerconfig
+file /system/etc/event-log-tags  # logd and logcat
+file /system/etc/hosts /system/etc/passwd /system/etc/group  # libc
+file /system_ext/etc/passwd /system_ext/etc/group /product/etc/passwd /product/etc/group  # libc
+file /system/etc/fs_config_dirs /system/etc/fs_config_files /product/etc/fs_config_dirs /product/etc/fs_config_files  # libcutils
+
+# --- only for the simulator: nx2run mounts a tmpfs there
+folder /run 0755 0 0 u:object_r:rootfs:s0  # nx2run stops without this folder
+folder /nx2 0755 0 0 u:object_r:rootfs:s0  # nx2start -i: modules, log
+
+# --- what is named but may be missing
+missing libart.so    # libunwindstack looks for Java stacks, no Java runs here
+missing libartd.so   # test version of it
+missing libdexfile.so   # libunwindstack, only for Java stacks
+missing libdexfiled.so  # test version of it
+missing libperfetto_android_internal.so  # only for recordings (atrace, battery, power); libperfetto_c reports that it is missing and goes on
+missing libRS_internal.so  # linkerconfig only writes the name into its output
+missing libft2.so    # linkerconfig, only a name
+missing libfdtrack.so  # linkerconfig, only a name
+
+# --- left out
+no32bit  # the package also has programs for 32 bit, our runtime only runs 64 bit
+drop /apex/com.android.runtime/bin/crash_dump*  # needs ptrace, which does not exist here: it crashes itself and then starts again without end. The runtime writes the calls of a crashed program into the log (tools/names.py)

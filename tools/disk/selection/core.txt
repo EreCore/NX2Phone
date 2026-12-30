@@ -1,0 +1,42 @@
+# Disk "core": in addition the native services that system_server waits for. Without Java yet.
+# Project maintainer: EreCore (Dean Schroeder)
+include picture.txt
+size 640
+
+program /system/bin/vold /system/bin/vdc /system/bin/vold_prepare_subdirs  # storage: StorageManagerService waits for vold
+program /system/bin/installd  # app folders: PackageManager waits for it
+program /system/bin/lmkd  # who ends first when memory is short
+program /system/bin/tombstoned  # takes crash reports
+program /system/bin/keystore2 /system/bin/credstore /system/bin/gatekeeperd  # keys and screen lock
+program /system/bin/gpuservice  # GraphicsEnvironment of each app asks it
+program /system/bin/idmap2d /system/bin/idmap2  # Overlays
+program /system/bin/audioserver /system/bin/mediametrics /system/bin/mediaextractor /system/bin/mediaserver  # Ton
+program /system/bin/storaged /system/bin/incidentd /system/bin/incident_helper  # measurements and reports
+program /system/bin/netd /system/bin/ndc /system/bin/bpfloader /system/bin/iptables /system/bin/ip6tables /system/bin/tc /system/bin/ip  # network
+program /system/bin/hw/android.system.suspend-service  # PowerManager
+program /system/bin/aconfigd-system /system/bin/prng_seeder /system/bin/misctrl  # switches, random numbers. Our nx2apex takes the place of apexd
+program /system/bin/boringssl_self_test64  # init.rc starts it before everything else
+program /system/bin/casefolding_remover  # init.rc waits for its answer
+program /system/bin/logwrapper /system/bin/e2fsck /system/bin/app_process64  # used by init, vold and later the Zygote
+module com.android.os.statsd  # statsd
+module com.android.sdkext  # derive_classpath and derive_sdk
+module com.android.configinfrastructure  # aconfigd-mainline
+module com.android.conscrypt  # boringssl_self_test64 of the module
+module com.android.resolv  # netd loads libnetd_resolv.so from it
+module com.android.tethering  # netbpfload and the BPF programs
+file /system/bin/iptables-restore /system/bin/ip6tables-restore  # netd starts them under these names
+services /system/etc/init /apex/com.android.os.statsd/etc /apex/com.android.sdkext/etc /apex/com.android.configinfrastructure/etc  # their .rc files
+file /system/etc/bpf/**  # BPF programs of the system
+file /system/etc/security/**  # certificates
+file /system/etc/classpaths/** /apex/com.android.sdkext/etc/**  # derive_classpath
+file /system/etc/preloaded-classes /system/etc/dirty-image-objects  # later for the Zygote
+
+load libincident.so  # statsd in the module takes them from the system
+load libaudio-resampler.so  # libaudioprocessing gets it at its first use
+missing libandroidio.so  # only with Java, is in the module of the Java runtime
+missing libaudiopolicymanagercustom.so  # manufacturers could supply a control of their own here
+missing libsobridge.so  # libnativeloader: list of names for other kinds of processors
+missing libwalkstack.so  # libnativeloader, the same list
+missing libuprobestats_client.so  # measuring points in the kernel, the module stays out
+missing libstagefright_hdcp.so  # copy protection when videos are transmitted, from the manufacturer
+drop /apex/com.android.tethering/etc/bpf/mainline/dscpPolicy*  # marks packets by urgency and calls itself for that, which the kernel only allows to translated filters. ConnectivityService gets along without it

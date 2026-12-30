@@ -1,0 +1,62 @@
+nx2: only its own thread wakes a host task that is outside the kernel
+
+It was TASK_UNINTERRUPTIBLE there, and the thaw of a cgroup calls
+wake_up_process() for every task in it. The scheduler then handed the CPU to a
+thread that was computing, or waiting for that very CPU, and nobody could enter
+the kernel any more. The phone stood still after 282 s when Android ended an
+app; rt/tests/guest/thaw.c does it within a second.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/arch/lkl/include/asm/sched.h b/arch/lkl/include/asm/sched.h
+index 534cd55..b01bbde 100644
+--- a/arch/lkl/include/asm/sched.h
++++ b/arch/lkl/include/asm/sched.h
+@@ -5,11 +5,21 @@
+ #include <asm/kasan.h>
+ #include <uapi/asm/host_ops.h>
+ 
++/*
++ * A host task whose thread has left the kernel, usually to compute, is
++ * "parked". It used to be TASK_UNINTERRUPTIBLE, and there are wake-ups for
++ * whoever waits like that without asking whether he does: the thaw of a cgroup
++ * wakes each of its tasks. The scheduler then gave the CPU to a thread that was
++ * not there to take it, and nobody got it back. Only the thread itself ends
++ * this state, when it comes in again (switch_to_host_task).
++ */
++#define TASK_HOST_WAKE	(TASK_NORMAL | TASK_PARKED)
++
+ static inline void thread_sched_jb(void)
+ {
+ 	if (test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD)) {
+ 		set_ti_thread_flag(current_thread_info(), TIF_SCHED_JB);
+-		set_current_state(TASK_UNINTERRUPTIBLE);
++		set_special_state(TASK_PARKED);
+ 		lkl_ops->jmp_buf_set(&current_thread_info()->sched_jb,
+ 				     schedule);
+ 		/*
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index ab3ebdf..df649e2 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -190,7 +190,7 @@ static struct task_struct *idle_host_task;
+ void wakeup_idle_host_task(void)
+ {
+ 	if (!need_resched() && idle_host_task)
+-		wake_up_process(idle_host_task);
++		wake_up_state(idle_host_task, TASK_HOST_WAKE);
+ }
+ 
+ static int idle_host_task_loop(void *unused)
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 8e974d9..c5bc6c5 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -143,7 +143,7 @@ void switch_to_host_task(struct task_struct *task)
+ 	if (current == task)
+ 		return;
+ 
+-	wake_up_process(task);
++	wake_up_state(task, TASK_HOST_WAKE);
+ 	thread_sched_jb();
+ 	lkl_ops->sem_down(task_thread_info(task)->sched_sem);
+ 	schedule_tail(abs_prev);

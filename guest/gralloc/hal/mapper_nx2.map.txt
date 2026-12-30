@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Export map for mapper.nx2.so (Stable-C AIMapper V5).
+# Project maintainer: EreCore (Dean Schroeder)
+MAPPER_NX2 {
+  global:
+    AIMapper_loadIMapper;
+    ANDROID_HAL_MAPPER_VERSION;
+    ANDROID_HAL_STABLEC_VERSION;
+  local:
+    *;
+};

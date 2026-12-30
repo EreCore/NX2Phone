@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The shortest way to a picture: SurfaceFlinger and the boot animation, no ART,
+# no zygote, no /data. Every program is the package's own; ours are only the
+# buffer allocator and the composer.
+# Project maintainer: EreCore (Dean Schroeder)
+#
+# Goes to /system/etc/init/hw/nx2phone-picture.rc and is chosen with
+#   androidboot.init_rc=/system/etc/init/hw/nx2phone-picture.rc
+# on the kernel command line: init then reads this file and what it imports,
+# nothing else (system/core/init/init.cpp, LoadBootScripts). It has to lie on
+# /system: actions of files under /vendor run in the vendor_init process.
+#
+# Order that init adds by itself (init.cpp, SecondStageMain):
+#   SetupCgroups, early-init, wait for ro.cold_boot_done (ueventd), init,
+#   late-init, then the property triggers.
+#
+# The modules (APEX) lie unpacked on the disk. nx2start -i has put them at
+# /nx2/apex and wrote /nx2/module.rc, whose early-init binds each of
+# them to its place and sets up the linker: apexd with its loop devices and
+# dm-verity is not needed for that.
+
+import /init.environ.rc
+import /nx2/module.rc
+import /system/etc/init/logd.rc
+import /system/etc/init/servicemanager.rc
+import /system/etc/init/surfaceflinger.rc
+import /system/etc/init/bootanim.rc
+# ours: the services android.hardware.graphics.allocator.IAllocator/default and
+# android.hardware.graphics.composer3.IComposer/default
+import /vendor/etc/init/nx2_allocator.rc
+import /vendor/etc/init/nx2_composer.rc
+
+on early-init
+    # as in the package's init.rc: descriptors and priorities of the services
+    setrlimit nice 40 40
+    setrlimit nofile 32768 524288
+    setrlimit memlock 65536 65536
+
+    # The linker wants a configuration before the modules are there.
+    mkdir /linkerconfig/bootstrap 0755
+    mkdir /linkerconfig/default 0755
+    write /linkerconfig/bootstrap/ld.config.txt \#
+    write /linkerconfig/default/ld.config.txt \#
+    chmod 644 /linkerconfig/bootstrap/ld.config.txt
+    chmod 644 /linkerconfig/default/ld.config.txt
+    mount none /linkerconfig/bootstrap /linkerconfig bind rec
+
+    # Makes the nodes in /dev; init waits for its ro.cold_boot_done.
+    start ueventd
+
+    # next: the early-init of module.rc, see above
+
+on init
+    symlink /proc/self/fd /dev/fd
+    symlink /proc/self/fd/0 /dev/stdin
+    symlink /proc/self/fd/1 /dev/stdout
+    symlink /proc/self/fd/2 /dev/stderr
+
+    mkdir /dev/binderfs
+    mount binder binder /dev/binderfs stats=global
+    chmod 0755 /dev/binderfs
+    symlink /dev/binderfs/binder /dev/binder
+    symlink /dev/binderfs/hwbinder /dev/hwbinder
+    symlink /dev/binderfs/vndbinder /dev/vndbinder
+    chmod 0666 /dev/binderfs/hwbinder
+    chmod 0666 /dev/binderfs/binder
+    chmod 0666 /dev/binderfs/vndbinder
+
+    # room for the start of many programs that log at once
+    write /proc/sys/net/unix/max_dgram_qlen 2400
+
+    # as post-fs-data in the package's init.rc: SurfaceFlinger waits five
+    # seconds for the word that it may keep its shaders there
+    mkdir /data/misc 01771 system misc
+    mkdir /data/misc/surfaceflinger 0700 system system
+    setprop service.sf.cache_dir_available 1
+
+    start logd
+    start nx2-logcat
+    start servicemanager
+    write /dev/kmsg "<5>nx2phone: picture 2/6 binder mounted, servicemanager started"
+
+# nx2start -p ro.nx2.picture=1. Without it everything up to here has to stand.
+on late-init && property:ro.nx2.picture=1
+    trigger nx2-picture
+
+# Whoever comes first waits for the others through servicemanager.
+on nx2-picture
+    start vendor.gralloc-allocator-nx2
+    start vendor.hwcomposer-nx2
+    start surfaceflinger
+    write /dev/kmsg "<5>nx2phone: picture 3/6 buffers, composer and SurfaceFlinger started"
+
+# Marks for the log. bootanim itself is started by SurfaceFlinger with
+# ctl.start once it has a display (SurfaceFlinger::initBootProperties).
+on property:servicemanager.ready=true
+    write /dev/kmsg "<5>nx2phone: picture 4/6 servicemanager takes services"
+
+on property:init.svc.bootanim=running
+    write /dev/kmsg "<5>nx2phone: picture 5/6 SurfaceFlinger has a display, the start animation runs"
+
+on property:init.svc.bootanim=stopped
+    write /dev/kmsg "<4>nx2phone: the start animation has ended (service.bootanim.exit=${service.bootanim.exit:-empty})"
+
+on property:init.svc.surfaceflinger=restarting
+    write /dev/kmsg "<3>nx2phone: SurfaceFlinger crashed and starts again"
+
+service ueventd /system/bin/ueventd
+    class core
+    critical
+    seclabel u:r:ueventd:s0
+    user root
+    shutdown critical
+
+# Everything the programs log, for nx2start and so for the SD card. It waits
+# for logd by starting again.
+# By way of its standard output: with -f it keeps lines until it has 4 KiB of them
+# (logcat.cpp), and the last words of what crashes are missing or late.
+service nx2-logcat /system/bin/sh -c "exec /system/bin/logcat -b main,system,crash -v brief > /nx2/log"
+    user root
+    group root log
+    seclabel u:r:logpersist:s0
+    disabled
+    restart_period 1

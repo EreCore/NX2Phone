@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Soong build definitions for NX2Phone Gralloc (core library, mapper.nx2.so, allocator service).
+// Project maintainer: EreCore (Dean Schroeder)
+
+cc_library_static {
+    name: "libnx2gralloc_core",
+    vendor: true,
+    apex_available: [
+        "//apex_available:platform",
+        "com.android.media.swcodec",
+    ],
+    srcs: [
+        "core/nx2_gralloc_formats.c",
+        "core/nx2_gralloc_meta.c",
+        "core/nx2_gralloc_core.c",
+    ],
+    local_include_dirs: [
+        "core",
+        "../../common",
+    ],
+    export_include_dirs: [
+        "core",
+    ],
+    cflags: [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+}
+
+cc_library_shared {
+    name: "mapper.nx2",
+    vendor: true,
+    relative_install_path: "hw",
+    vintf_fragments: ["hal/nx2_mapper.xml"],
+    version_script: "hal/mapper_nx2.map.txt",
+    srcs: [
+        "hal/mapper_nx2.cpp",
+    ],
+    static_libs: [
+        "libnx2gralloc_core",
+    ],
+    header_libs: [
+        "libimapper_stablec",
+        "libcutils_headers",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+}
+
+cc_binary {
+    name: "vendor.nx2.graphics.allocator-service",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["hal/nx2_allocator.rc"],
+    vintf_fragments: ["hal/nx2_allocator.xml"],
+    srcs: [
+        "hal/allocator_service.cpp",
+    ],
+    static_libs: [
+        "libnx2gralloc_core",
+        "libaidlcommonsupport",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "libcutils",
+        "liblog",
+        "android.hardware.graphics.allocator-V3-ndk",
+        "android.hardware.graphics.common-V7-ndk",
+        "android.hardware.common-V2-ndk",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+}

@@ -1,0 +1,4 @@
+glyphs.json: outlines from Google's Material Symbols (style "rounded", filled, 48 px),
+https://github.com/google/material-design-icons, Apache License 2.0. Taken on 26 December 2026.
+Colours and arrangement (tools/disk/app_icons.py) are by NX2Phone.
+Project maintainer: EreCore (Dean Schroeder)

@@ -1,0 +1,140 @@
+nx2: BPF ring buffers without an MMU
+
+Linux maps their data twice, one after the other, so that a record may go over
+the end. Here a record that would do so starts at the beginning instead, and a
+discarded one fills the rest: every reader steps over those already. Programs
+get the memory itself as their mapping.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/kernel/bpf/ringbuf.c b/kernel/bpf/ringbuf.c
+index 780fe51..bba504a 100644
+--- a/kernel/bpf/ringbuf.c
++++ b/kernel/bpf/ringbuf.c
+@@ -99,6 +99,19 @@ static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
+ 	size_t array_size;
+ 	int i;
+ 
++	/* Without an MMU nothing can be mapped twice. There no record goes over
++	 * the end of the data (see __bpf_ringbuf_reserve), so the second half
++	 * is never touched: it is only there because programs mmap() it. */
++	if (!IS_ENABLED(CONFIG_MMU)) {
++		nr_pages = nr_meta_pages + 2 * nr_data_pages;
++		rb = alloc_pages_exact((size_t)nr_pages << PAGE_SHIFT, flags);
++		if (rb) {
++			rb->pages = NULL;
++			rb->nr_pages = nr_pages;
++		}
++		return rb;
++	}
++
+ 	/* Each data page is mapped twice to allow "virtual"
+ 	 * continuous read of samples wrapping around the end of ring
+ 	 * buffer area:
+@@ -199,13 +212,9 @@ static struct bpf_map *ringbuf_map_alloc(union bpf_attr *attr)
+ 	    !PAGE_ALIGNED(attr->max_entries))
+ 		return ERR_PTR(-EINVAL);
+ 
+-	/* Both ring types require two adjacent aliases of the data pages.
+-	 * NOMMU vmap() is a BUG, and a single mapping breaks wrapped records.
+-	 */
+-	if (IS_ENABLED(CONFIG_LKL) && !IS_ENABLED(CONFIG_MMU)) {
+-		pr_warn_once("BPF: ring buffers require double mapping, unavailable on NOMMU LKL\n");
++	/* the kernel reads what a program writes there, over the end as well */
++	if (!IS_ENABLED(CONFIG_MMU) && attr->map_type == BPF_MAP_TYPE_USER_RINGBUF)
+ 		return ERR_PTR(-EOPNOTSUPP);
+-	}
+ 
+ 	rb_map = bpf_map_area_alloc(sizeof(*rb_map), NUMA_NO_NODE);
+ 	if (!rb_map)
+@@ -232,6 +241,10 @@ static void bpf_ringbuf_free(struct bpf_ringbuf *rb)
+ 	struct page **pages = rb->pages;
+ 	int i, nr_pages = rb->nr_pages;
+ 
++	if (!IS_ENABLED(CONFIG_MMU)) {
++		free_pages_exact(rb, (size_t)nr_pages << PAGE_SHIFT);
++		return;
++	}
+ 	vunmap(rb);
+ 	for (i = 0; i < nr_pages; i++)
+ 		__free_page(pages[i]);
+@@ -269,6 +282,21 @@ static int ringbuf_map_get_next_key(struct bpf_map *map, void *key,
+ 	return -ENOTSUPP;
+ }
+ 
++#ifndef CONFIG_MMU
++/* The memory itself is the mapping: programs and kernel share one address space. */
++static unsigned long ringbuf_map_get_unmapped_area(struct file *filp, unsigned long addr,
++						   unsigned long len, unsigned long pgoff, unsigned long flags)
++{
++	struct bpf_map *map = filp->private_data;
++	struct bpf_ringbuf_map *rb_map = container_of(map, struct bpf_ringbuf_map, map);
++	const unsigned long first = pgoff + RINGBUF_PGOFF, pages = PAGE_ALIGN(len) >> PAGE_SHIFT;
++
++	if (first < pgoff || first + pages < first || first + pages > rb_map->rb->nr_pages)
++		return -EINVAL;
++	return (unsigned long)rb_map->rb + (first << PAGE_SHIFT);
++}
++#endif
++
+ static int ringbuf_map_mmap_kern(struct bpf_map *map, struct vm_area_struct *vma)
+ {
+ 	struct bpf_ringbuf_map *rb_map;
+@@ -364,6 +392,9 @@ const struct bpf_map_ops ringbuf_map_ops = {
+ 	.map_alloc = ringbuf_map_alloc,
+ 	.map_free = ringbuf_map_free,
+ 	.map_mmap = ringbuf_map_mmap_kern,
++#ifndef CONFIG_MMU
++	.map_get_unmapped_area = ringbuf_map_get_unmapped_area,
++#endif
+ 	.map_poll = ringbuf_map_poll_kern,
+ 	.map_lookup_elem = ringbuf_map_lookup_elem,
+ 	.map_update_elem = ringbuf_map_update_elem,
+@@ -414,7 +445,7 @@ bpf_ringbuf_restore_from_rec(struct bpf_ringbuf_hdr *hdr)
+ 
+ static void *__bpf_ringbuf_reserve(struct bpf_ringbuf *rb, u64 size)
+ {
+-	unsigned long cons_pos, prod_pos, new_prod_pos, pend_pos, flags;
++	unsigned long cons_pos, prod_pos, new_prod_pos, pend_pos, flags, pad = 0;
+ 	struct bpf_ringbuf_hdr *hdr;
+ 	u32 len, pg_off, tmp_size, hdr_len;
+ 
+@@ -432,7 +463,13 @@ static void *__bpf_ringbuf_reserve(struct bpf_ringbuf *rb, u64 size)
+ 
+ 	pend_pos = rb->pending_pos;
+ 	prod_pos = rb->producer_pos;
+-	new_prod_pos = prod_pos + len;
++	if (!IS_ENABLED(CONFIG_MMU)) {
++		/* what would go over the end starts at the beginning instead */
++		pad = ringbuf_total_data_sz(rb) - (prod_pos & rb->mask);
++		if (len <= pad)
++			pad = 0;
++	}
++	new_prod_pos = prod_pos + pad + len;
+ 
+ 	while (prod_pos - pend_pos > 0) {
+ 		hdr = (void *)rb->data + (pend_pos & rb->mask);
+@@ -457,6 +494,12 @@ static void *__bpf_ringbuf_reserve(struct bpf_ringbuf *rb, u64 size)
+ 		return NULL;
+ 	}
+ 
++	if (pad) {   /* a discarded record, which every reader steps over */
++		hdr = (void *)rb->data + (prod_pos & rb->mask);
++		hdr->pg_off = bpf_ringbuf_rec_pg_off(rb, hdr);
++		hdr->len = (pad - BPF_RINGBUF_HDR_SZ) | BPF_RINGBUF_DISCARD_BIT;
++		prod_pos += pad;
++	}
+ 	hdr = (void *)rb->data + (prod_pos & rb->mask);
+ 	pg_off = bpf_ringbuf_rec_pg_off(rb, hdr);
+ 	hdr->len = size | BPF_RINGBUF_BUSY_BIT;
+@@ -467,6 +510,11 @@ static void *__bpf_ringbuf_reserve(struct bpf_ringbuf *rb, u64 size)
+ 
+ 	raw_res_spin_unlock_irqrestore(&rb->spinlock, flags);
+ 
++	/* A reader that waits before the discarded record would not be woken by
++	 * the commit, which compares its position with that of the new one. */
++	if (pad)
++		irq_work_queue(&rb->work);
++
+ 	return (void *)hdr + BPF_RINGBUF_HDR_SZ;
+ }
+ 

@@ -1,0 +1,9 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- The device's list of services. Without this file the fragments in manifest/ do not count. -->
+<!-- Project maintainer: EreCore (Dean Schroeder) -->
+<manifest version="9.0" type="device" target-level="202604">
+    <!-- our own policy is built from the package's of this version (os/init/policy) -->
+    <sepolicy>
+        <version>202604</version>
+    </sepolicy>
+</manifest>

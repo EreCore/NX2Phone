@@ -1,0 +1,98 @@
+NX2Phone @BUILD@
+Project maintainer: EreCore (Dean Schroeder)
+@DATE@
+
+LineageOS 24.0 (Android 17) on Nintendo Switch 2, as a homebrew application.
+Not an emulator and nothing is streamed: 64-bit ARM apps and games execute natively
+on the Switch 2 processor (six cores) and GPU (OpenGL ES via OunceVK), with Linux 6.18
+running alongside as a library inside the host title's process.
+
+It only writes to its own folder and to /NX2Diagnostics/NX2Phone. It never modifies
+console system memory, firmware, or other homebrew.
+
+The system is an unofficial, modified build of LineageOS, without the 87 proprietary
+Google files listed in tools/disk/selection/proprietary.txt. Apps share one host process
+and are not isolated from each other as on a retail phone — do not use it for banking
+or sensitive accounts.
+
+TWO EDITIONS (LOCAL BUILD PACKAGE)
+   NX2Phone       green icon    for normal use, writes minimal logs
+   NX2Phone Dev   orange icon   the same system with a local PC bridge (docs/dev.md)
+   Each has its own folder and its own data. They do not get in each other's way.
+
+1. COPY TO THE MICROSD CARD
+   Power the Switch 2 completely off and put its microSD card into your computer.
+   Copy the contents of "SD" directly to the top level of the card (sdmc:/), so that
+   /switch/NX2Phone/NX2Phone.nro (and /switch/NX2Phone-Dev/NX2Phone-Dev.nro) sits
+   directly under /switch/ — not inside an extra subfolder.
+   Inside disk/:
+     root.000 to root.002    the Android system, read-only
+     start.pak, apps.pak     boot and shared app preload caches
+     start.ani               the start animation
+     data.000 ...            your apps, settings and files. Replacing them resets
+                             NX2Phone. Grows automatically in 1 GiB steps when full.
+   For an update, replace everything except disk/data.*.
+
+2. START & FIRST BOOT (IMPORTANT)
+   Start a compatible host title and open NX2Phone from the homebrew menu.
+   NX2Phone checks the host title's resources (at least ~8.8 GiB of memory / 8800 MiB,
+   64 MiB of system-resource memory, and 6 CPU cores) and relies on the standard thread
+   limit. Mario Kart World has been tested and works. Other Switch 2 titles providing
+   the same limits (for example, The Legend of Zelda: Ocarina of Time for Nintendo
+   Switch 2 is a likely candidate) should work as well, though only Mario Kart World
+   has been tested so far.
+
+   FIRST BOOT — WAIT 2 MINUTES WITHOUT PRESSING ANYTHING:
+   On the very first boot, wait 2 minutes without pressing any buttons or touching the
+   screen, even if the home screen is already visible. First-boot setup and installation
+   of F-Droid and Fennec run in the background. Only start using controls afterwards.
+
+   Later starts reach the home screen in about 26 to 30 seconds. On the first boot,
+   NX2Phone takes language and time zone from the console.
+   To quit cleanly, hold Plus for three seconds and wait for the homebrew menu.
+
+3. CONTROLS & QUICK SETTINGS (CONTROL CENTER)
+   Open Notifications & Quick Settings (Control Center) with Minus or by swiping down:
+     Input tile        Shown as Controller (Controller only, default) -> Touch
+                       (Touch only) -> Both (Controller + Touch). In Touch-only mode,
+                       press Minus + L + R to re-enable the controller immediately if
+                       needed (when docked on a TV, the controller stays active).
+     Auto-rotate       Turns automatic screen rotation on or off. When enabled in
+                       handheld mode, portrait apps and games fill the whole screen
+                       when you hold the console upright.
+
+   Controller (default cursor mode):
+     Left stick              move pointer        Right stick  scroll
+     A / ZR                  tap / left click    L            right click
+     B                       back                R            home screen
+     X                       all apps            Y            open apps (overview)
+     Minus (tap)             notifications & Quick Settings
+     Minus + A / B / X       home / back / open apps (works in any mode, incl. games)
+     Minus + Y               toggle cursor mode / gamepad mode
+     Minus + D-Pad Up/Down   volume up / down    Minus + Left mute
+     Minus + D-Pad Right     rotate screen manually (e.g. docked on a TV)
+     Minus + L + R           emergency controller unlock in Touch-only mode
+     Hold Plus (3 seconds)   quit NX2Phone cleanly
+   In game mode, the D-Pad sends swipe gestures, Y sends a double-tap, and single-button
+   R / X / Y shortcuts are disabled (B stays back; use Minus + A for home).
+   USB mouse and keyboard work as well, alongside the on-screen keyboard.
+
+4. INTERNET
+   Uses the console's Wi-Fi automatically (Android sees it as a wired connection).
+   After sleep mode NX2Phone reconnects automatically. If that fails, press the HOME
+   button and reconnect under System Settings > Internet.
+
+5. APPS & GAMES
+   Includes F-Droid 2.0.3 (open-source app store without an account) and Fennec 162.0.1
+   (Firefox-based browser with add-ons such as uBlock Origin under Menu > Extensions).
+   Both install automatically during the first boot.
+   While an app or game is open, NX2Phone trims background services it does not need so
+   the foreground app gets the memory (music and downloads keep running).
+   Your own apps/games: copy .apk, .xapk, .apks or .apkm files (or a subfolder of split
+   APKs) into /switch/NX2Phone/apps/ (Dev: /switch/NX2Phone-Dev/apps/) and start NX2Phone.
+   They install after the home screen appears, and apps/RESULT.txt reports the outcome.
+   Only 64-bit (arm64-v8a) or architecture-independent apps run. No Google Play Services.
+   JavaScript runs without a JIT compiler, and there is no WebAssembly or WebGL.
+
+UNINSTALL
+   Delete /switch/NX2Phone, /switch/NX2Phone-Dev (if present), and /NX2Diagnostics/NX2Phone.

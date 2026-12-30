@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Keep plain file-backed EROFS and exclude vmap-based decompression on NOMMU LKL.
+# Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/fs/erofs/Kconfig b/fs/erofs/Kconfig
+index d81f331..8640c74 100644
+--- a/fs/erofs/Kconfig
++++ b/fs/erofs/Kconfig
+@@ -100,9 +100,11 @@ config EROFS_FS_BACKED_BY_FILE
+ 
+ 	  If you don't want to enable this feature, say N.
+ 
++# zutil uses vmap even before reading a compressed inode. Without ZIP the
++# superblock and legacy compressed inode paths already return -EOPNOTSUPP.
+ config EROFS_FS_ZIP
+ 	bool "EROFS Data Compression Support"
+-	depends on EROFS_FS
++	depends on EROFS_FS && (!LKL || MMU)
+ 	default y
+ 	help
+ 	  Enable transparent compression support for EROFS file systems.

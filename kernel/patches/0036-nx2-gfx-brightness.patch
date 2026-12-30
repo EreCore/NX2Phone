@@ -1,0 +1,109 @@
+nx2gfx: how much light the screen gives
+
+The composer passes on what the user sets, the host dims the picture with it.
+
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index a4cc5b3..5aba210 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -60,7 +60,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+ 	lkl_init lkl_cleanup lkl_guest_syscall lkl_task_clone_from lkl_task_exit \
+ 	nx2h_buf_alloc nx2h_buf_free nx2h_buf_access nx2h_buf_state \
+-	nx2h_scr_info nx2h_scr_present nx2h_scr_vsync nx2h_scr_shown nx2h_random
++	nx2h_scr_info nx2h_scr_present nx2h_scr_vsync nx2h_scr_shown nx2h_scr_brightness nx2h_random
+ 
+ ifeq ($(CONFIG_OUTPUT_FORMAT),elf32-i386)
+ LKL_ENTRY_POINTS += \
+diff --git a/arch/lkl/drivers/nx2gfx.c b/arch/lkl/drivers/nx2gfx.c
+index f5c2714..d39698c 100644
+--- a/arch/lkl/drivers/nx2gfx.c
++++ b/arch/lkl/drivers/nx2gfx.c
+@@ -60,6 +60,7 @@ int nx2h_scr_present(u64 id, u64 expected_ns, u64 *frame);
+ int nx2h_scr_vsync(u64 *ns, u64 *count);
+ /* the last picture that was on the screen, and when; never blocks */
+ int nx2h_scr_shown(u64 *frame, u64 *ns);
++int nx2h_scr_brightness(u32 permille);
+ 
+ int __weak nx2h_buf_alloc(struct nx2p_gfx_buffer *b)
+ {
+@@ -100,6 +101,11 @@ int __weak nx2h_scr_shown(u64 *frame, u64 *ns)
+ 	return -ENODEV;
+ }
+ 
++int __weak nx2h_scr_brightness(u32 permille)
++{
++	return -ENODEV;
++}
++
+ enum nx2gfx_op_kind {
+ 	NX2GFX_OP_ALLOC = 1,
+ 	NX2GFX_OP_FREE,
+@@ -107,6 +113,7 @@ enum nx2gfx_op_kind {
+ 	NX2GFX_OP_STATE,
+ 	NX2GFX_OP_DISPLAY,
+ 	NX2GFX_OP_PRESENT,
++	NX2GFX_OP_BRIGHTNESS,
+ };
+ 
+ struct nx2gfx_host_req {
+@@ -124,6 +131,7 @@ struct nx2gfx_host_req {
+ 			u64 addr;
+ 		} acc;
+ 		u32 state;
++		u32 brightness;
+ 		struct nx2p_gfx_display disp;
+ 		struct {
+ 			u64 id;
+@@ -259,6 +267,9 @@ static void nx2gfx_exec_host_req(struct nx2gfx_host_req *req)
+ 		req->rc = nx2h_scr_present(req->u.pres.id, req->u.pres.expected_ns,
+ 					   &req->u.pres.frame);
+ 		break;
++	case NX2GFX_OP_BRIGHTNESS:
++		req->rc = nx2h_scr_brightness(req->u.brightness);
++		break;
+ 	default:
+ 		req->rc = -EINVAL;
+ 		break;
+@@ -1210,6 +1221,20 @@ static long nx2gfx_ioctl_vsync(struct nx2gfx_client *client, unsigned long arg)
+ 	return 0;
+ }
+ 
++static long nx2gfx_ioctl_brightness(unsigned long arg)
++{
++	struct nx2gfx_host_req req = { .op = NX2GFX_OP_BRIGHTNESS };
++	int rc;
++
++	if (!nx2gfx_user_ptr_ok(arg) ||
++	    copy_from_user(&req.u.brightness, (void __user *)arg, sizeof(req.u.brightness))) {
++		nx2gfx_err("BRIGHTNESS", "bad user pointer %#lx (-EFAULT)", arg);
++		return -EFAULT;
++	}
++	rc = nx2gfx_submit_host_req(&g_nx2gfx, &req);
++	return rc < 0 ? rc : req.rc;
++}
++
+ static long nx2gfx_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+ 	struct nx2gfx_client *client = file->private_data;
+@@ -1225,6 +1250,8 @@ static long nx2gfx_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 		return nx2gfx_ioctl_present(arg);
+ 	case NX2P_GFX_VSYNC:
+ 		return nx2gfx_ioctl_vsync(client, arg);
++	case NX2P_GFX_BRIGHTNESS:
++		return nx2gfx_ioctl_brightness(arg);
+ 	default:
+ 		nx2gfx_err("IOCTL", "unknown ioctl %#x on device fd (-ENOTTY)", cmd);
+ 		return -ENOTTY;
+diff --git a/arch/lkl/drivers/nx2p_gfx.h b/arch/lkl/drivers/nx2p_gfx.h
+index b304cd5..0b46451 100644
+--- a/arch/lkl/drivers/nx2p_gfx.h
++++ b/arch/lkl/drivers/nx2p_gfx.h
+@@ -116,6 +116,7 @@ struct nx2p_gfx_event {
+ #define NX2P_GFX_DISPLAY   _IOR('N', 0x10, struct nx2p_gfx_display)
+ #define NX2P_GFX_PRESENT   _IOWR('N', 0x11, struct nx2p_gfx_present)
+ #define NX2P_GFX_VSYNC     _IOW('N', 0x12, __nx2p_u32)      /* events on (1) or off (0) for this descriptor */
++#define NX2P_GFX_BRIGHTNESS _IOW('N', 0x13, __nx2p_u32)     /* how much light the screen gives, 0 to 1000 */
+ /* on a buffer's descriptor */
+ #define NX2P_BUF_INFO      _IOR('N', 0x20, struct nx2p_gfx_buffer)
+ #define NX2P_BUF_ACCESS    _IOWR('N', 0x21, struct nx2p_gfx_access)

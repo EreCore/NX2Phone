@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# What the package's own start script (init.rc and its parts, unchanged) finds
+# different on our machine. Each entry says why. It lies in /system_ext: init lets
+# a script replace services only within the same half of the system.
+# Project maintainer: EreCore (Dean Schroeder)
+
+# odsign signs the code that a phone compiles for itself after an update of a
+# module and checks it at each start. Here all code was compiled on the PC and
+# lies on the read-only disk: nothing to sign, nothing to check. init waits for
+# both words.
+service odsign /system/bin/sh -c "setprop odsign.key.done 1; setprop odsign.verification.success 1; setprop odsign.verification.done 1"
+    override
+    class core
+    user root
+    group system
+    oneshot
+    disabled
+
+# On a phone mount_all finds out whether /data is encrypted, and its answer
+# starts the classes main and late_start. Here the host has mounted the disk,
+# and nothing is encrypted.
+on late-fs
+    trigger nonencrypted
+
+# After the loader (init.rc: exec_start bpfloader): the one table it cannot make
+# and whose absence ends whoever asks for it.
+on load-bpf-programs
+    exec u:r:init:s0 root root -- /vendor/bin/nx2bpf
+
+# Everything the programs log, for nx2start and so for the SD card.
+# By way of its standard output: with -f it keeps lines until it has 4 KiB of them
+# (logcat.cpp), and the last words of what crashes are missing or late.
+service nx2-logcat /system/bin/sh -c "exec /system/bin/logcat -b main,system,crash -v brief > /nx2/log"
+    user root
+    group root log
+    seclabel u:r:logpersist:s0
+    disabled
+    restart_period 1
+
+# How much memory is left and which programs run, once a minute in the kernel's log.
+service nx2-state /system/bin/sh /system_ext/bin/nx2-state.sh 60
+    user root
+    group root log readproc
+    seclabel u:r:logpersist:s0
+    disabled
+    restart_period 60
+
+on init
+    start nx2-logcat
+    start nx2-state

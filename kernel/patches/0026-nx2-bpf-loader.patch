@@ -1,0 +1,64 @@
+nx2: what the phone system's network filters ask of the kernel
+
+- net.core.bpf_jit_enable and its neighbours can be set. LKL has no compiler
+  for BPF and interprets every filter; the loader refuses to go on where it
+  cannot set them.
+- The processors LKL runs on here take unaligned accesses, as their own
+  kernels say. Without that word the verifier refuses filters that read
+  addresses out of packets.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index 18f2ed9..921553c 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -1,6 +1,7 @@
+ config LKL
+ 	def_bool y
+ 	depends on !SMP && !COREDUMP && !SECCOMP && !UPROBES && !COMPAT && !USER_RETURN_NOTIFIER
++	select HAVE_EFFICIENT_UNALIGNED_ACCESS if 64BIT	# arm64 and x86-64, as their own kernels say
+ 	select ARCH_THREAD_STACK_ALLOCATOR
+ 	select GENERIC_ATOMIC64
+ 	select GENERIC_HWEIGHT
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 51a64ca..3bb60c1 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -19,6 +19,7 @@
+ #include <linux/task_work.h>
+ #include <linux/syscalls.h>
+ #include <linux/sysctl.h>
++#include <net/net_namespace.h>
+ #include <linux/kthread.h>
+ #include <linux/platform_device.h>
+ #include <asm/host_ops.h>
+@@ -673,9 +674,29 @@ static const struct ctl_table nx2_vm_table[] = {
+ 	},
+ };
+ 
++/* net.core.bpf_jit_enable and its two neighbours exist only in kernels with a
++ * compiler for BPF. LKL has none, its filters are interpreted, and these
++ * switches change nothing about it: they are here because the phone system's
++ * loader (NetBpfLoad.cpp) refuses to load any filter where it cannot set them. */
++#ifndef CONFIG_BPF_JIT
++static int nx2_bpf_jit[3];
++static struct ctl_table nx2_net_table[] = {
++	{ .procname = "bpf_jit_enable", .data = &nx2_bpf_jit[0], .maxlen = sizeof(int), .mode = 0644,
++	  .proc_handler = proc_dointvec_minmax, .extra1 = SYSCTL_ZERO, .extra2 = SYSCTL_TWO },
++	{ .procname = "bpf_jit_harden", .data = &nx2_bpf_jit[1], .maxlen = sizeof(int), .mode = 0600,
++	  .proc_handler = proc_dointvec_minmax, .extra1 = SYSCTL_ZERO, .extra2 = SYSCTL_TWO },
++	{ .procname = "bpf_jit_kallsyms", .data = &nx2_bpf_jit[2], .maxlen = sizeof(int), .mode = 0600,
++	  .proc_handler = proc_dointvec_minmax, .extra1 = SYSCTL_ZERO, .extra2 = SYSCTL_ONE },
++};
++#endif
++
+ static int __init nx2_vm_sysctls(void)
+ {
+ 	register_sysctl_init("vm", nx2_vm_table);
++#ifndef CONFIG_BPF_JIT
++	if (!register_net_sysctl(&init_net, "net/core", nx2_net_table))
++		pr_warn("nx2: net.core.bpf_jit_enable is missing, no network filters\n");
++#endif
+ 	return 0;
+ }
+ late_initcall(nx2_vm_sysctls);

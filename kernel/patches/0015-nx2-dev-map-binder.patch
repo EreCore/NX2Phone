@@ -1,0 +1,103 @@
+diff --git a/arch/lkl/include/asm/unistd.h b/arch/lkl/include/asm/unistd.h
+index 3be4f35..872ee92 100644
+--- a/arch/lkl/include/asm/unistd.h
++++ b/arch/lkl/include/asm/unistd.h
+@@ -9,6 +9,7 @@ __SYSCALL(__NR_nx2_set_reaper, sys_nx2_set_reaper)
+ __SYSCALL(__NR_nx2_dev_map, sys_nx2_dev_map)
+ __SYSCALL(__NR_nx2_zap_threads, sys_nx2_zap_threads)
+ __SYSCALL(__NR_nx2_exec_threads, sys_nx2_exec_threads)
++__SYSCALL(__NR_nx2_dev_unmap, sys_nx2_dev_unmap)
+ 
+ #define __SC_ASCII(t, a) #t "," #a
+ 
+diff --git a/arch/lkl/include/uapi/asm/unistd.h b/arch/lkl/include/uapi/asm/unistd.h
+index c6e4781..022b867 100644
+--- a/arch/lkl/include/uapi/asm/unistd.h
++++ b/arch/lkl/include/uapi/asm/unistd.h
+@@ -24,3 +24,4 @@
+ #define __NR_nx2_dev_map		(__NR_arch_specific_syscall + 7)
+ #define __NR_nx2_zap_threads		(__NR_arch_specific_syscall + 8)
+ #define __NR_nx2_exec_threads		(__NR_arch_specific_syscall + 9)
++#define __NR_nx2_dev_unmap		(__NR_arch_specific_syscall + 10)
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 0ac9aa9..430b7bf 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -30,9 +30,12 @@ static asmlinkage long sys_nx2_exec(int fd, const char __user *comm);
+ static asmlinkage long sys_nx2_signal_dequeue(struct siginfo __user *uinfo, struct sigaction __user *uact);
+ static asmlinkage long sys_nx2_flags_addr(void);
+ static asmlinkage long sys_nx2_set_reaper(void);
+-static asmlinkage long sys_nx2_dev_map(unsigned int fd, unsigned long len, unsigned long pgoff);
++static asmlinkage long sys_nx2_dev_map(unsigned int fd, unsigned long len,
++				       unsigned long pgoff, unsigned long prot,
++				       unsigned long flags);
+ static asmlinkage long sys_nx2_zap_threads(int exit_code);
+ static asmlinkage long sys_nx2_exec_threads(void);
++static asmlinkage long sys_nx2_dev_unmap(unsigned long addr, unsigned long len);
+ int lkl_task_clone_from(int parent_pid, unsigned long flags);
+ int lkl_task_exit(int code, int group);
+ 
+@@ -381,19 +384,56 @@ SYSCALL_DEFINE2(nx2_signal_dequeue, struct siginfo __user *, uinfo, struct sigac
+  * that ends while children of it still run made the kernel reparent them to
+  * NULL (forget_original_parent: crash). NX2Linux's host task calls this once:
+  * orphans become its children, and the runtime reaps them. */
+-/* Address of a shared mapping of a device that maps by address on a kernel
+- * without MMU (f_op->get_unmapped_area, e.g. DRM DMA GEM buffers): NX2Linux
+- * runs guest programs in the kernel's address space, so the runtime uses the
+- * kernel's own buffer for MAP_SHARED of such files. */
+-SYSCALL_DEFINE3(nx2_dev_map, unsigned int, fd, unsigned long, len, unsigned long, pgoff)
++/* Address of a direct device mapping on a kernel without MMU
++ * (f_op->get_unmapped_area, e.g. DRM DMA GEM buffers and Binder): NX2Linux
++ * runs guest programs in the kernel's address space, so the runtime maps the
++ * kernel's own buffer. Optional prot/flags (0 for legacy 3-argument callers)
++ * are validated against f_op->mmap_capabilities before mapping. */
++SYSCALL_DEFINE5(nx2_dev_map, unsigned int, fd, unsigned long, len,
++		unsigned long, pgoff, unsigned long, prot, unsigned long, flags)
+ {
+ 	CLASS(fd, f)(fd);
++	struct file *file;
+ 
+ 	if (fd_empty(f))
+ 		return -EBADF;
+-	if (!fd_file(f)->f_op->get_unmapped_area)
++	file = fd_file(f);
++	if (!file->f_op->get_unmapped_area)
+ 		return -ENODEV;
+-	return (long)fd_file(f)->f_op->get_unmapped_area(fd_file(f), 0, len, pgoff, MAP_SHARED);
++#ifndef CONFIG_MMU
++	if (file->f_op->mmap_capabilities) {
++		unsigned int caps = file->f_op->mmap_capabilities(file);
++
++		if (!(caps & NOMMU_MAP_DIRECT))
++			return -ENODEV;
++		if (((prot & PROT_WRITE) && !(caps & NOMMU_MAP_WRITE)) ||
++		    ((prot & PROT_EXEC) && !(caps & NOMMU_MAP_EXEC)) ||
++		    ((prot & PROT_READ) && !(caps & NOMMU_MAP_READ))) {
++			pr_err("nx2_dev_map: %d:%d fd %u prot 0x%lx flags 0x%lx failed %d\n",
++			       current->group_leader->pid, current->pid,
++			       fd, prot, flags, -EPERM);
++			return -EPERM;
++		}
++	}
++#endif
++	if (!flags)
++		flags = MAP_SHARED;
++	return (long)file->f_op->get_unmapped_area(file, 0, len, pgoff, flags);
++}
++
++#if defined(CONFIG_ANDROID_BINDER_IPC) && !defined(CONFIG_MMU)
++int binder_nommu_unmap(unsigned long addr, unsigned long len);
++#endif
++
++/* Notify NOMMU device drivers when the runtime unmaps a direct device range
++ * (e.g. munmap() before close() on Binder). */
++SYSCALL_DEFINE2(nx2_dev_unmap, unsigned long, addr, unsigned long, len)
++{
++#if defined(CONFIG_ANDROID_BINDER_IPC) && !defined(CONFIG_MMU)
++	return binder_nommu_unmap(addr, len);
++#else
++	return 0;
++#endif
+ }
+ 
+ /* The start of do_group_exit() without do_exit(): NX2Linux's runtime ends a

@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Check guest transfers per LKL task, including scalar and zeroing operations.
+# Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index ffb706a..96c02e8 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -10,7 +10,6 @@ config LKL
+ 	select NO_HZ_IDLE
+ 	select NO_PREEMPT
+ 	select ARCH_WANT_FRAME_POINTERS
+-	select UACCESS_MEMCPY
+ 	select GENERIC_STRNCPY_FROM_USER
+ 	select GENERIC_STRNLEN_USER
+ 	select HAVE_ARCH_KASAN
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 01ad6b6..b148f8c 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -58,7 +58,7 @@ endif
+ LDFLAGS_vmlinux += -r
+ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+-	lkl_init lkl_cleanup lkl_task_clone_from lkl_task_exit
++	lkl_init lkl_cleanup lkl_guest_syscall lkl_task_clone_from lkl_task_exit
+ 
+ ifeq ($(CONFIG_OUTPUT_FORMAT),elf32-i386)
+ LKL_ENTRY_POINTS += \
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+index 190bb06..86abcd4 100644
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -25,7 +25,11 @@ static inline int arch_object_is_on_stack(const void *obj)
+ 	return addr >= stack && addr - stack < stack_size;
+ }
+ 
++typedef int (*lkl_guest_copy_t)(void *, void *, unsigned long, unsigned long, int);
++
+ struct thread_info {
++	lkl_guest_copy_t guest_copy;
++	void *guest_mm;
+ 	struct task_struct *task;
+ 	unsigned long flags;
+ 	int preempt_count;
+diff --git a/arch/lkl/include/asm/uaccess.h b/arch/lkl/include/asm/uaccess.h
+new file mode 100644
+index 0000000..602025e
+--- /dev/null
++++ b/arch/lkl/include/asm/uaccess.h
+@@ -0,0 +1,83 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later
++ * Route guest transfers through the runtime while it holds the address space lock.
++ * Project maintainer: EreCore (Dean Schroeder)
++ */
++#ifndef _ASM_LKL_UACCESS_H
++#define _ASM_LKL_UACCESS_H
++
++#include <linux/string.h>
++#include <asm/thread_info.h>
++
++/* String helpers may probe the entire remaining address space before the
++ * first byte. Check actual permissions only at transfer time. */
++static inline int lkl_access_ok(const void __user *p, unsigned long n)
++{
++	unsigned long addr = (unsigned long)p;
++
++	return !n || (addr >= 4096 && n <= ~0UL - addr);
++}
++#define __access_ok lkl_access_ok
++
++static inline unsigned long lkl_transfer(void *kernel, unsigned long addr,
++					 unsigned long n, int op)
++{
++	struct thread_info *ti = current_thread_info();
++
++	if (!n)
++		return 0;
++	if (!lkl_access_ok((void __user *)addr, n))
++		return n;
++	if (ti->guest_copy) {
++		int left = ti->guest_copy(ti->guest_mm, kernel, addr, n, op);
++
++		/* like raw_copy_*: the number of bytes that were not copied */
++		return left < 0 || (unsigned long)left > n ? n : left;
++	}
++
++	/* Internal host calls deliberately use host allocations and stacks. */
++	if (op == 0)
++		memcpy(kernel, (const void *)addr, n);
++	else if (op == 1)
++		memcpy((void *)addr, kernel, n);
++	else
++		memset((void *)addr, 0, n);
++	return 0;
++}
++
++static inline __must_check unsigned long
++raw_copy_from_user(void *to, const void __user *from, unsigned long n)
++{
++	return lkl_transfer(to, (unsigned long)from, n, 0);
++}
++
++static inline __must_check unsigned long
++raw_copy_to_user(void __user *to, const void *from, unsigned long n)
++{
++	return lkl_transfer((void *)from, (unsigned long)to, n, 1);
++}
++
++static inline __must_check unsigned long
++__clear_user(void __user *to, unsigned long n)
++{
++	return lkl_transfer(NULL, (unsigned long)to, n, 2);
++}
++#define __clear_user __clear_user
++#define INLINE_COPY_FROM_USER
++#define INLINE_COPY_TO_USER
++
++/* The kernel reads its own memory with care here and there (d_path does for
++ * every name). The generic versions take the way of user memory, where the
++ * guest's pages are asked for: every path became "xxxx". Nothing of the
++ * kernel ever faults on LKL. */
++#define __get_kernel_nofault(dst, src, type, label)			\
++do {									\
++	memcpy((dst), (src), sizeof(type));				\
++	if (0)								\
++		goto label;						\
++} while (0)
++#define __put_kernel_nofault(dst, src, type, label)			\
++	__get_kernel_nofault(dst, src, type, label)
++
++/* Use the generic scalar get/put fallbacks, which call raw_copy_* too. */
++#include <asm-generic/uaccess.h>
++#endif
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 0ac9aa9..a2150f3 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -118,8 +118,11 @@ static void del_host_task(void *arg)
+ 
+ static struct lkl_tls_key *task_key;
+ 
+-long lkl_syscall(long no, long *params)
++long lkl_guest_syscall(long no, long *params, lkl_guest_copy_t copy, void *mm);
++
++static long do_lkl_syscall(long no, long *params, lkl_guest_copy_t copy, void *mm)
+ {
++	struct thread_info *ti;
+ 	struct task_struct *task = host0;
+ 	long ret;
+ 
+@@ -139,7 +142,13 @@ long lkl_syscall(long no, long *params)
+ 
+ 	switch_to_host_task(task);
+ 
++	/* A sleeping syscall can yield the CPU to an unrelated address space. */
++	ti = current_thread_info();
++	ti->guest_mm = mm;
++	ti->guest_copy = copy;
+ 	ret = run_syscall(no, params);
++	ti->guest_copy = NULL;
++	ti->guest_mm = NULL;
+ 
+ 	if (no == __NR_reboot) {
+ 		thread_sched_jb();
+@@ -152,6 +161,18 @@ long lkl_syscall(long no, long *params)
+ 	return ret;
+ }
+ 
++long lkl_syscall(long no, long *params)
++{
++	return do_lkl_syscall(no, params, NULL, NULL);
++}
++
++long lkl_guest_syscall(long no, long *params, lkl_guest_copy_t copy, void *mm)
++{
++	if (!copy || !mm || !params)
++		return -EFAULT;
++	return do_lkl_syscall(no, params, copy, mm);
++}
++
+ static struct task_struct *idle_host_task;
+ 
+ /* called from idle, don't failed, don't block */
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index c625fef..8e974d9 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -13,6 +13,8 @@ static int init_ti(struct thread_info *ti)
+ 	if (!ti->sched_sem)
+ 		return -ENOMEM;
+ 
++	ti->guest_copy = NULL;
++	ti->guest_mm = NULL;
+ 	ti->dead = false;
+ 	ti->prev_sched = NULL;
+ 	ti->tid = 0;

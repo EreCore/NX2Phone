@@ -1,0 +1,126 @@
+nx2: turning interrupts off and on takes no call
+
+Every lock does it, some fifty million times while the phone starts, and
+hardly ever has an interrupt come in between: a twentieth of all the kernel's
+work was to call a function that looked and found nothing.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/arch/lkl/include/asm/Kbuild b/arch/lkl/include/asm/Kbuild
+index 80176bb..5707495 100644
+--- a/arch/lkl/include/asm/Kbuild
++++ b/arch/lkl/include/asm/Kbuild
+@@ -3,7 +3,6 @@ generic-y += cmpxchg-local.h
+ generic-y += cmpxchg.h
+ generic-y += extable.h
+ generic-y += ioctl.h
+-generic-y += irqflags.h
+ generic-y += mcs_spinlock.h
+ generic-y += param.h
+ generic-y += parport.h
+diff --git a/arch/lkl/include/asm/irqflags.h b/arch/lkl/include/asm/irqflags.h
+new file mode 100644
+index 0000000..16ff808
+--- /dev/null
++++ b/arch/lkl/include/asm/irqflags.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_IRQFLAGS_H
++#define _ASM_LKL_IRQFLAGS_H
++
++/* The kernel turns interrupts off and on with every lock, and hardly ever has
++ * one come in between. So that is looked at here, without a call. */
++#include <linux/compiler.h>
++#include <linux/types.h>
++
++#define ARCH_IRQ_DISABLED 0
++#define ARCH_IRQ_ENABLED 1
++
++extern bool lkl_irqs_enabled;
++extern unsigned long lkl_irqs_pending;
++void lkl_run_pending_irqs(void);
++
++static inline unsigned long arch_local_save_flags(void)
++{
++	barrier();
++	return lkl_irqs_enabled;
++}
++#define arch_local_save_flags arch_local_save_flags
++
++static inline void arch_local_irq_restore(unsigned long flags)
++{
++	barrier();
++	if (flags == ARCH_IRQ_ENABLED && !lkl_irqs_enabled && unlikely(READ_ONCE(lkl_irqs_pending)))
++		lkl_run_pending_irqs();
++	lkl_irqs_enabled = flags;
++	barrier();
++}
++#define arch_local_irq_restore arch_local_irq_restore
++
++#include <asm-generic/irqflags.h>
++
++#endif /* _ASM_LKL_IRQFLAGS_H */
+diff --git a/arch/lkl/kernel/irq.c b/arch/lkl/kernel/irq.c
+index e9301cb..4ccc514 100644
+--- a/arch/lkl/kernel/irq.c
++++ b/arch/lkl/kernel/irq.c
+@@ -24,11 +24,11 @@
+  * corresponding part of the arrary.
+  */
+ static unsigned long irq_status[NR_IRQS/IRQ_STATUS_BITS];
+-static unsigned long irq_index_status;
++unsigned long lkl_irqs_pending;	/* which words of irq_status have a bit */
+ 
+ static inline unsigned long test_and_clear_irq_index_status(void)
+ {
+-	return __sync_fetch_and_and(&irq_index_status, 0);
++	return __sync_fetch_and_and(&lkl_irqs_pending, 0);
+ }
+ 
+ static inline unsigned long test_and_clear_irq_status(int index)
+@@ -42,14 +42,14 @@ void set_irq_pending(int irq)
+ 	int bit = irq % IRQ_STATUS_BITS;
+ 
+ 	__sync_fetch_and_or(&irq_status[index], BIT(bit));
+-	__sync_fetch_and_or(&irq_index_status, BIT(index));
++	__sync_fetch_and_or(&lkl_irqs_pending, BIT(index));
+ }
+ 
+ static struct irq_info {
+ 	const char *user;
+ } irqs[NR_IRQS];
+ 
+-static bool irqs_enabled;
++bool lkl_irqs_enabled;
+ 
+ static struct pt_regs dummy;
+ 
+@@ -88,7 +88,7 @@ int lkl_trigger_irq(int irq)
+ 	 * IRQ -> softirq -> lkl_trigger_irq) make sure we are actually allowed
+ 	 * to run irqs at this point
+ 	 */
+-	if (!irqs_enabled) {
++	if (!lkl_irqs_enabled) {
+ 		set_irq_pending(irq);
+ 		lkl_cpu_put();
+ 		return 0;
+@@ -202,17 +202,11 @@ void lkl_put_irq_block(int irq, int nr_irqs, const char *user)
+ 		lkl_put_irq(irq + i, user);
+ }
+ 
+-unsigned long arch_local_save_flags(void)
++/* Interrupts are about to be on again, and some wait (asm/irqflags.h) */
++void lkl_run_pending_irqs(void)
+ {
+-	return irqs_enabled;
+-}
+-
+-void arch_local_irq_restore(unsigned long flags)
+-{
+-	if (flags == ARCH_IRQ_ENABLED && irqs_enabled == ARCH_IRQ_DISABLED &&
+-	    !in_interrupt())
++	if (!in_interrupt())
+ 		run_irqs();
+-	irqs_enabled = flags;
+ }
+ 
+ #ifdef CONFIG_IRQ_WORK

@@ -1,0 +1,15 @@
+NX2Phone brings these apps with it. They are unchanged, exactly as f-droid.org gives them out, with its signature.
+They are installed at the first start. If you do not want them, delete the file before that, or uninstall the app.
+
+F-Droid.apk   the app store F-Droid, without an account
+              License:  GNU General Public License 3.0 or later (GPL-3.0-or-later)
+              Source:   https://gitlab.com/fdroid/fdroidclient
+              From:     https://f-droid.org/packages/org.fdroid.fdroid/
+
+Fennec.apk    the browser Fennec F-Droid 162.0.1, based on Firefox. Not a product of Mozilla.
+              License:  Mozilla Public License 2.0 (MPL-2.0)
+              Source:   https://f-droid.org/packages/org.mozilla.fennec_fdroid/
+              Add-ons such as uBlock Origin are in the browser's menu under "Extensions".
+
+The WebView in other apps is the one of LineageOS (Chromium, BSD license and others:
+https://source.chromium.org/chromium/chromium/src/+/main:LICENSE).

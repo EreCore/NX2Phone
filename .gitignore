@@ -1,0 +1,8 @@
+/build-*
+/kernel-tree
+/external
+/releases
+__pycache__/
+*.pyc
+*.core
+/logs

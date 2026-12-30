@@ -1,0 +1,48 @@
+# Disk "first picture": SurfaceFlinger and the start animation, without Java.
+# Project maintainer: EreCore (Dean Schroeder)
+#
+# The driver for EGL (WP30), Gralloc (WP31) and the composer (WP32) are added with --over,
+# together with their entries in /vendor/etc/vintf and their .rc files.
+include start.txt
+size 384
+
+program /system/bin/surfaceflinger  # the display
+program /system/bin/bootanimation  # the first picture
+program /system/bin/screencap  # screenshot to check it, needs almost the same libraries
+services /system/etc/init  # surfaceflinger.rc and bootanim.rc
+
+file /product/media/bootanimation.zip /product/media/bootanimation-dark.zip  # the pictures of the animation (BootAnimation.cpp:78)
+file /system/framework/framework-res.apk /system/framework/org.lineageos.platform-res.apk  # AssetManager::addDefaultAssets, font of the progress display
+file /apex/com.android.i18n/etc/**  # data of ICU, which libhwui and libandroid_runtime link
+file /system/etc/vintf/** /system_ext/etc/vintf/** /product/etc/vintf/**  # which services there may be: servicemanager looks here
+file /system/etc/displayconfig/**  # properties of the displays
+
+# SurfaceFlinger, libhwui and libinput load these two only with the first measured value. If they are missing, the process ends.
+load libstatssocket.so libstatspull.so  # libstatssocket_lazy and libstatspull_lazy: LOG_ALWAYS_FATAL
+
+# hwservicemanager is missing on purpose: libhidlbase checks with access() whether it is there and then
+# answers "does not exist" at once instead of waiting for it. All of our HALs are AIDL.
+
+# --- what is named but may be missing
+missing android.hardware.graphics.composer3-V1-ndk.so  # libgraphicsenv: list of names for drivers that can be loaded
+missing android.hardware.renderscript@1.0.so  # libgraphicsenv, the same list
+missing android.hidl.memory@1.0-impl.so  # libgraphicsenv, the same list
+missing libRSCpuRef.so  # libgraphicsenv, the same list
+missing libRSDriver.so  # libgraphicsenv, the same list
+missing libbacktrace.so  # libgraphicsenv, the same list
+missing libbcinfo.so  # libgraphicsenv, the same list
+missing libblas.so  # libgraphicsenv, the same list
+missing libcompiler_rt.so  # libgraphicsenv, the same list
+missing libion.so  # libgraphicsenv, the same list
+missing libutilscallstack.so  # libgraphicsenv, the same list
+missing libGLES_android.so  # libEGL: old software driver, not in the package any more
+missing libc2plugin_store.so  # codecs, only when something is played
+missing libcodec2_soft_*.so  # codecs, only when something is played
+missing libcom.android.media.swcodec.apexcodecs.so  # codecs, only when something is played
+missing libmediaformatshaper.so  # codecs, only when something is recorded
+missing libmediautils_delayed.so  # watchdog of the media services
+missing libcom.android.npumanager.so  # AI accelerator
+missing libidmap2.so  # Overlays, only system_server creates them
+missing libnativebridge.so  # only with Java
+missing libnativehelper.so  # only with Java
+missing libnativeloader.so  # only with Java

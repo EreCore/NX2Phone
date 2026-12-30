@@ -1,0 +1,6 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- What the device asks of the phone system: nothing beyond what every version has. Without this
+     file system_server finds that the two do not fit and says so in a window at each start. -->
+<!-- Project maintainer: EreCore (Dean Schroeder) -->
+<compatibility-matrix version="9.0" type="device">
+</compatibility-matrix>

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- What the console has, for PackageManager (/vendor/etc/permissions). -->
+<!-- Project maintainer: EreCore (Dean Schroeder) -->
+<permissions>
+    <feature name="android.hardware.sensor.accelerometer" />
+    <feature name="android.hardware.screen.portrait" />
+    <feature name="android.hardware.screen.landscape" />
+    <feature name="android.hardware.touchscreen" />
+    <feature name="android.hardware.touchscreen.multitouch" />
+    <feature name="android.hardware.faketouch" />
+    <feature name="android.hardware.gamepad" />
+    <feature name="android.hardware.audio.output" />
+    <feature name="android.hardware.ethernet" />
+    <!-- Without it no app gets a WifiManager, and some apps end (guest/wifi/NoWifi.java). It is always switched off. -->
+    <feature name="android.hardware.wifi" />
+    <feature name="android.software.app_widgets" />
+    <feature name="android.software.home_screen" />
+    <feature name="android.software.input_methods" />
+    <feature name="android.software.picture_in_picture" />
+    <feature name="android.software.activities_on_secondary_displays" />
+</permissions>

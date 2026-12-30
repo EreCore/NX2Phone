@@ -1,0 +1,1464 @@
+From 5c5ebf0737141152d0c30ed14c334c092cd541e6 Mon Sep 17 00:00:00 2001
+From: Anti-Gravity <agy@localhost>
+Date: Sat, 26 Dec 2026 03:11:48 +0100
+Subject: [PATCH] art: support shared boot.oat via x19 Thread slots and
+ per-process .bss
+
+Enable sharing a single read-only/executable boot.oat mapping across
+multiple Java processes whose boot.art spaces reside at distinct low-4GiB
+addresses (NX2Phone E14):
+- Add ART_SHARED_BOOT_OAT build flag, dex2oat --shared-boot-oat option,
+  and deterministic OatHeader key shared-boot-oat with loader validation.
+- Store process-local boot_image_begin and boot_oat_bss_begin in
+  Thread::tlsPtr_ (accessible via x19) and initialize them in
+  Thread::InitCardTable().
+- Emit x19-relative MOVZ/MOVK+ADD (4 GiB range, +2 insns/+8 B) for boot
+  image addresses/methods/strings/types/intrinsics and @CriticalNative
+  JNI entrypoints, and x19-relative ADD(LSL #12)+LDR (16 MiB range,
+  +1 insn/+4 B) for boot.oat .bss accesses; eliminate .data.img.rel.ro
+  from shared boot image extensions.
+- Update OatWriter, MultiOatRelativePatcher (unadjusted target_offset
+  without .rodata skew), and Arm64RelativePatcher to patch image-relative
+  and bss-relative offsets into MOVZ/MOVK and ADD(LSL #12)+LDR placeholders.
+- Add OatFile::SetupPrivateBss() for process-private anonymous RW .bss,
+  decouple boot.oat mapping from boot.art reservation in ImageSpace,
+  fix ArtMethod JNI/resolution trampoline relocation to use oat_diff,
+  and update Heap boot_images_size_/request_begin/contiguity checks to
+  cover the full ImageSize (not just SectionObjects End).
+---
+ build/art.go                                  |   5 +
+ compiler/driver/compiler_options.cc           |   7 +-
+ compiler/driver/compiler_options.h            |   8 +
+ compiler/optimizing/code_generator_arm64.cc   | 170 ++++++++++++++----
+ compiler/optimizing/code_generator_arm64.h    |  13 ++
+ dex2oat/dex2oat.cc                            |   7 +
+ dex2oat/dex2oat_options.cc                    |   4 +
+ dex2oat/dex2oat_options.def                   |   1 +
+ .../linker/arm64/relative_patcher_arm64.cc    |  46 ++++-
+ dex2oat/linker/image_writer.h                 |   9 +
+ dex2oat/linker/multi_oat_relative_patcher.h   |  10 ++
+ dex2oat/linker/oat_writer.cc                  | 117 ++++++------
+ runtime/gc/heap.cc                            |  36 +++-
+ runtime/gc/space/image_space.cc               | 101 +++++++++--
+ runtime/oat/oat.cc                            |   2 +
+ runtime/oat/oat.h                             |   7 +-
+ runtime/oat/oat_file.cc                       |  28 +++
+ runtime/oat/oat_file.h                        |   7 +
+ runtime/runtime.h                             |   6 +
+ runtime/thread.cc                             |  15 +-
+ runtime/thread.h                              |  23 ++-
+ tools/cpp-define-generator/thread.def         |   4 +
+ 22 files changed, 502 insertions(+), 124 deletions(-)
+
+diff --git a/build/art.go b/build/art.go
+index 758e09b..fe78b0f 100644
+--- a/build/art.go
++++ b/build/art.go
+@@ -67,6 +67,11 @@ func globalFlags(ctx android.LoadHookContext) ([]string, []string) {
+ 		asflags = append(asflags, "-DART_USE_EXPLICIT_FAULT_CHECKS=1")
+ 	}
+ 
++	if ctx.Config().IsEnvTrue("ART_SHARED_BOOT_OAT") {
++		cflags = append(cflags, "-DART_SHARED_BOOT_OAT=1")
++		asflags = append(asflags, "-DART_SHARED_BOOT_OAT=1")
++	}
++
+ 	cflags = append(cflags, "-DART_DEFAULT_GC_TYPE_IS_"+gcType)
+ 
+ 	if ctx.Config().IsEnvTrue("ART_HEAP_POISONING") {
+diff --git a/compiler/driver/compiler_options.cc b/compiler/driver/compiler_options.cc
+index 4c6795a..4d59874 100644
+--- a/compiler/driver/compiler_options.cc
++++ b/compiler/driver/compiler_options.cc
+@@ -90,7 +90,12 @@ CompilerOptions::CompilerOptions()
+       check_profiled_methods_(ProfileMethodsCheck::kNone),
+       max_image_block_size_(std::numeric_limits<uint32_t>::max()),
+       passes_to_run_(nullptr),
+-      enable_profile_code_(false) {}
++      enable_profile_code_(false),
++#ifdef ART_SHARED_BOOT_OAT
++      shared_boot_oat_(true) {}
++#else
++      shared_boot_oat_(false) {}
++#endif
+ 
+ CompilerOptions::~CompilerOptions() {
+   // Everything done by member destructors.
+diff --git a/compiler/driver/compiler_options.h b/compiler/driver/compiler_options.h
+index ea77430..e93aae3 100644
+--- a/compiler/driver/compiler_options.h
++++ b/compiler/driver/compiler_options.h
+@@ -264,6 +264,10 @@ class CompilerOptions final {
+     return !implicit_null_checks_ && !implicit_so_checks_ && !implicit_suspend_checks_;
+   }
+ 
++  bool GetSharedBootOat() const {
++    return shared_boot_oat_;
++  }
++
+   bool IsGeneratingImage() const {
+     return IsBootImage() || IsBootImageExtension() || IsAppImage();
+   }
+@@ -568,6 +572,10 @@ class CompilerOptions final {
+   // Generate code for low-overhead tracing
+   bool enable_profile_code_;
+ 
++  // Address boot.art and boot.oat .bss via Thread (x19) so one boot.oat RX mapping
++  // can be shared across processes with independent boot.art base addresses.
++  bool shared_boot_oat_;
++
+   friend class Dex2Oat;
+   friend class CommonCompilerDriverTest;
+   friend class CommonCompilerTestImpl;
+diff --git a/compiler/optimizing/code_generator_arm64.cc b/compiler/optimizing/code_generator_arm64.cc
+index b18e188..9211ef0 100644
+--- a/compiler/optimizing/code_generator_arm64.cc
++++ b/compiler/optimizing/code_generator_arm64.cc
+@@ -5134,14 +5134,18 @@ void CodeGeneratorARM64::LoadMethod(MethodLoadKind load_kind, Location temp, HIn
+   switch (load_kind) {
+     case MethodLoadKind::kBootImageLinkTimePcRelative: {
+       DCHECK(GetCompilerOptions().IsBootImage() || GetCompilerOptions().IsBootImageExtension());
+-      // Add ADRP with its PC-relative method patch.
+       vixl::aarch64::Label* adrp_label =
+           NewBootImageMethodPatch(invoke->GetResolvedMethodReference());
+-      EmitAdrpPlaceholder(adrp_label, XRegisterFrom(temp));
+-      // Add ADD with its PC-relative method patch.
+       vixl::aarch64::Label* add_label =
+           NewBootImageMethodPatch(invoke->GetResolvedMethodReference(), adrp_label);
+-      EmitAddPlaceholder(add_label, XRegisterFrom(temp), XRegisterFrom(temp));
++      if (UseSharedBootOatCodegen()) {
++        EmitSharedBootImageAddressPlaceholder(adrp_label, add_label, XRegisterFrom(temp));
++      } else {
++        // Add ADRP with its PC-relative method patch.
++        EmitAdrpPlaceholder(adrp_label, XRegisterFrom(temp));
++        // Add ADD with its PC-relative method patch.
++        EmitAddPlaceholder(add_label, XRegisterFrom(temp), XRegisterFrom(temp));
++      }
+       break;
+     }
+     case MethodLoadKind::kBootImageRelRo: {
+@@ -5164,10 +5168,14 @@ void CodeGeneratorARM64::LoadMethod(MethodLoadKind load_kind, Location temp, HIn
+       break;
+     }
+     case MethodLoadKind::kBssEntry: {
+-      // Add ADRP with its PC-relative .bss entry patch.
+       vixl::aarch64::Label* adrp_label = NewMethodBssEntryPatch(invoke->GetMethodReference());
+-      EmitAdrpPlaceholder(adrp_label, XRegisterFrom(temp));
+-      // Add LDR with its PC-relative .bss entry patch.
++      if (UseSharedBootOatCodegen()) {
++        EmitSharedBootOatBssHighPlaceholder(adrp_label, XRegisterFrom(temp));
++      } else {
++        // Add ADRP with its PC-relative .bss entry patch.
++        EmitAdrpPlaceholder(adrp_label, XRegisterFrom(temp));
++      }
++      // Add LDR with its .bss entry patch.
+       vixl::aarch64::Label* ldr_label =
+           NewMethodBssEntryPatch(invoke->GetMethodReference(), adrp_label);
+       // All aligned loads are implicitly atomic consume operations on ARM64.
+@@ -5215,14 +5223,18 @@ void CodeGeneratorARM64::GenerateStaticOrDirectCall(
+       if (invoke->GetCodePtrLocation() == CodePtrLocation::kCallCriticalNative) {
+         // Do not materialize the method pointer, load directly the entrypoint.
+         DCHECK(callee_method.IsInvalid());
+-        // Add ADRP with its PC-relative JNI entrypoint patch.
+         vixl::aarch64::Label* adrp_label =
+             NewBootImageJniEntrypointPatch(invoke->GetResolvedMethodReference());
+-        EmitAdrpPlaceholder(adrp_label, lr);
+-        // Add the LDR with its PC-relative method patch.
+         vixl::aarch64::Label* add_label =
+             NewBootImageJniEntrypointPatch(invoke->GetResolvedMethodReference(), adrp_label);
+-        EmitLdrOffsetPlaceholder(add_label, lr, lr);
++        if (UseSharedBootOatCodegen()) {
++          EmitSharedBootImageJniEntrypointPlaceholder(adrp_label, add_label, lr);
++        } else {
++          // Add ADRP with its PC-relative JNI entrypoint patch.
++          EmitAdrpPlaceholder(adrp_label, lr);
++          // Add the LDR with its PC-relative method patch.
++          EmitLdrOffsetPlaceholder(add_label, lr, lr);
++        }
+         break;
+       }
+       FALLTHROUGH_INTENDED;
+@@ -5587,9 +5599,129 @@ void CodeGeneratorARM64::EmitLdrOffsetPlaceholder(vixl::aarch64::Label* fixup_la
+   __ ldr(out, MemOperand(base, /* offset placeholder */ 0));
+ }
+ 
++void CodeGeneratorARM64::EmitSharedBootImageAddressPlaceholder(vixl::aarch64::Label* lo_label,
++                                                               vixl::aarch64::Label* hi_label,
++                                                               vixl::aarch64::Register out) {
++  CHECK(out.IsX());
++  vixl::aarch64::UseScratchRegisterScope temps(GetVIXLAssembler());
++  vixl::aarch64::Register tmp = vixl::aarch64::NoReg;
++  if (!out.Is(ip0) && temps.TryAcquire(ip0)) {
++    tmp = ip0;
++  } else if (!out.Is(ip1) && temps.TryAcquire(ip1)) {
++    tmp = ip1;
++  }
++  __ Ldr(out, MemOperand(tr, Thread::BootImageBeginOffset<kArm64PointerSize>().Int32Value()));
++  if (tmp.IsValid()) {
++    {
++      SingleEmissionCheckScope guard(GetVIXLAssembler());
++      __ Bind(lo_label);
++      __ movz(tmp, /* offset_lo16 placeholder */ 0, 0);
++    }
++    {
++      SingleEmissionCheckScope guard(GetVIXLAssembler());
++      __ Bind(hi_label);
++      __ movk(tmp, /* offset_hi16 placeholder */ 0, 16);
++    }
++    __ Add(out, out, tmp);
++  } else {
++    // Both ip0 and ip1 are live in the caller: emit a scratch-free 8x ADD(LSL #12) + ADD chain
++    // (128 MiB range; 0x2000 placeholder distinguishes this from 0x1000 single-ADD .bss loads).
++    {
++      EmissionCheckScope guard(GetVIXLAssembler(), 8 * kInstructionSize);
++      __ Bind(lo_label);
++      for (int i = 0; i < 8; ++i) {
++        __ add(out, out, Operand(0x2000));
++      }
++    }
++    {
++      SingleEmissionCheckScope guard(GetVIXLAssembler());
++      __ Bind(hi_label);
++      __ add(out, out, Operand(0));
++    }
++  }
++}
++
++void CodeGeneratorARM64::EmitSharedBootImageJniEntrypointPlaceholder(
++    vixl::aarch64::Label* lo_label,
++    vixl::aarch64::Label* hi_label,
++    vixl::aarch64::Register out) {
++  CHECK(out.IsX());
++  vixl::aarch64::UseScratchRegisterScope temps(GetVIXLAssembler());
++  vixl::aarch64::Register tmp = vixl::aarch64::NoReg;
++  if (!out.Is(ip0) && temps.TryAcquire(ip0)) {
++    tmp = ip0;
++  } else if (!out.Is(ip1) && temps.TryAcquire(ip1)) {
++    tmp = ip1;
++  }
++  __ Ldr(out, MemOperand(tr, Thread::BootImageBeginOffset<kArm64PointerSize>().Int32Value()));
++  if (tmp.IsValid()) {
++    {
++      SingleEmissionCheckScope guard(GetVIXLAssembler());
++      __ Bind(lo_label);
++      __ movz(tmp, /* offset_lo16 placeholder */ 0, 0);
++    }
++    {
++      SingleEmissionCheckScope guard(GetVIXLAssembler());
++      __ Bind(hi_label);
++      __ movk(tmp, /* offset_hi16 placeholder */ 0, 16);
++    }
++    __ Ldr(out, MemOperand(out, tmp));
++  } else {
++    {
++      EmissionCheckScope guard(GetVIXLAssembler(), 8 * kInstructionSize);
++      __ Bind(lo_label);
++      for (int i = 0; i < 8; ++i) {
++        __ add(out, out, Operand(0x2000));
++      }
++    }
++    {
++      SingleEmissionCheckScope guard(GetVIXLAssembler());
++      __ Bind(hi_label);
++      __ ldr(out, MemOperand(out, 0));
++    }
++  }
++}
++
++void CodeGeneratorARM64::EmitSharedBootOatBssHighPlaceholder(vixl::aarch64::Label* fixup_label,
++                                                             vixl::aarch64::Register reg) {
++  DCHECK(reg.IsX());
++  __ Ldr(reg, MemOperand(tr, Thread::BootOatBssBeginOffset<kArm64PointerSize>().Int32Value()));
++  SingleEmissionCheckScope guard(GetVIXLAssembler());
++  __ Bind(fixup_label);
++  // 0x1000 forces sh=1 (ADD Xd, Xn, #1, LSL #12); Arm64RelativePatcher overwrites imm12.
++  __ add(reg, reg, Operand(0x1000));
++}
++
+ void CodeGeneratorARM64::LoadBootImageRelRoEntry(vixl::aarch64::Register reg,
+                                                  uint32_t boot_image_offset) {
+   DCHECK(reg.IsW());
++  if (UseSharedBootOatCodegen()) {
++    // Boot image extensions in shared-boot-oat mode compute boot.art addresses directly
++    // from Thread::boot_image_begin without per-process .data.img.rel.ro mutations.
++    vixl::aarch64::UseScratchRegisterScope temps(GetVIXLAssembler());
++    vixl::aarch64::Register tmp = vixl::aarch64::NoReg;
++    if (!reg.X().Is(ip0) && temps.TryAcquire(ip0)) {
++      tmp = ip0;
++    } else if (!reg.X().Is(ip1) && temps.TryAcquire(ip1)) {
++      tmp = ip1;
++    }
++    __ Ldr(reg.X(), MemOperand(tr, Thread::BootImageBeginOffset<kArm64PointerSize>().Int32Value()));
++    if (tmp.IsValid()) {
++      __ Mov(tmp, boot_image_offset);
++      __ Add(reg.X(), reg.X(), tmp);
++    } else {
++      uint32_t pages = boot_image_offset >> 12;
++      while (pages > 0u) {
++        uint32_t chunk = std::min(pages, 0xfffu);
++        __ Add(reg.X(), reg.X(), Operand(chunk << 12));
++        pages -= chunk;
++      }
++      if ((boot_image_offset & 0xfffu) != 0u) {
++        __ Add(reg.X(), reg.X(), Operand(boot_image_offset & 0xfffu));
++      }
++    }
++    return;
++  }
+   // Add ADRP with its PC-relative boot image .data.img.rel.ro patch.
+   vixl::aarch64::Label* adrp_label = NewBootImageRelRoPatch(boot_image_offset);
+   EmitAdrpPlaceholder(adrp_label, reg.X());
+@@ -5601,12 +5671,16 @@ void CodeGeneratorARM64::LoadBootImageRelRoEntry(vixl::aarch64::Register reg,
+ void CodeGeneratorARM64::LoadBootImageAddress(vixl::aarch64::Register reg,
+                                               uint32_t boot_image_reference) {
+   if (GetCompilerOptions().IsBootImage()) {
+-    // Add ADRP with its PC-relative type patch.
+     vixl::aarch64::Label* adrp_label = NewBootImageIntrinsicPatch(boot_image_reference);
+-    EmitAdrpPlaceholder(adrp_label, reg.X());
+-    // Add ADD with its PC-relative type patch.
+     vixl::aarch64::Label* add_label = NewBootImageIntrinsicPatch(boot_image_reference, adrp_label);
+-    EmitAddPlaceholder(add_label, reg.X(), reg.X());
++    if (UseSharedBootOatCodegen()) {
++      EmitSharedBootImageAddressPlaceholder(adrp_label, add_label, reg.X());
++    } else {
++      // Add ADRP with its PC-relative type patch.
++      EmitAdrpPlaceholder(adrp_label, reg.X());
++      // Add ADD with its PC-relative type patch.
++      EmitAddPlaceholder(add_label, reg.X(), reg.X());
++    }
+   } else if (GetCompilerOptions().GetCompilePic()) {
+     LoadBootImageRelRoEntry(reg, boot_image_reference);
+   } else {
+@@ -5622,14 +5696,18 @@ void CodeGeneratorARM64::LoadTypeForBootImageIntrinsic(vixl::aarch64::Register r
+                                                        TypeReference target_type) {
+   // Load the type the same way as for HLoadClass::LoadKind::kBootImageLinkTimePcRelative.
+   DCHECK(GetCompilerOptions().IsBootImage() || GetCompilerOptions().IsBootImageExtension());
+-  // Add ADRP with its PC-relative type patch.
+   vixl::aarch64::Label* adrp_label =
+       NewBootImageTypePatch(*target_type.dex_file, target_type.TypeIndex());
+-  EmitAdrpPlaceholder(adrp_label, reg.X());
+-  // Add ADD with its PC-relative type patch.
+   vixl::aarch64::Label* add_label =
+       NewBootImageTypePatch(*target_type.dex_file, target_type.TypeIndex(), adrp_label);
+-  EmitAddPlaceholder(add_label, reg.X(), reg.X());
++  if (UseSharedBootOatCodegen()) {
++    EmitSharedBootImageAddressPlaceholder(adrp_label, add_label, reg.X());
++  } else {
++    // Add ADRP with its PC-relative type patch.
++    EmitAdrpPlaceholder(adrp_label, reg.X());
++    // Add ADD with its PC-relative type patch.
++    EmitAddPlaceholder(add_label, reg.X(), reg.X());
++  }
+ }
+ 
+ void CodeGeneratorARM64::LoadIntrinsicDeclaringClass(vixl::aarch64::Register reg, HInvoke* invoke) {
+@@ -5933,15 +6011,19 @@ void InstructionCodeGeneratorARM64::VisitLoadClass(HLoadClass* cls) NO_THREAD_SA
+       DCHECK(codegen_->GetCompilerOptions().IsBootImage() ||
+              codegen_->GetCompilerOptions().IsBootImageExtension());
+       DCHECK_EQ(read_barrier_option, kWithoutReadBarrier);
+-      // Add ADRP with its PC-relative type patch.
+       const DexFile& dex_file = cls->GetDexFile();
+       dex::TypeIndex type_index = cls->GetTypeIndex();
+       vixl::aarch64::Label* adrp_label = codegen_->NewBootImageTypePatch(dex_file, type_index);
+-      codegen_->EmitAdrpPlaceholder(adrp_label, out.X());
+-      // Add ADD with its PC-relative type patch.
+       vixl::aarch64::Label* add_label =
+           codegen_->NewBootImageTypePatch(dex_file, type_index, adrp_label);
+-      codegen_->EmitAddPlaceholder(add_label, out.X(), out.X());
++      if (codegen_->UseSharedBootOatCodegen()) {
++        codegen_->EmitSharedBootImageAddressPlaceholder(adrp_label, add_label, out.X());
++      } else {
++        // Add ADRP with its PC-relative type patch.
++        codegen_->EmitAdrpPlaceholder(adrp_label, out.X());
++        // Add ADD with its PC-relative type patch.
++        codegen_->EmitAddPlaceholder(add_label, out.X(), out.X());
++      }
+       break;
+     }
+     case HLoadClass::LoadKind::kBootImageRelRo: {
+@@ -5967,11 +6049,15 @@ void InstructionCodeGeneratorARM64::VisitLoadClass(HLoadClass* cls) NO_THREAD_SA
+     case HLoadClass::LoadKind::kBssEntry:
+     case HLoadClass::LoadKind::kBssEntryPublic:
+     case HLoadClass::LoadKind::kBssEntryPackage: {
+-      // Add ADRP with its PC-relative Class .bss entry patch.
+       vixl::aarch64::Register temp = XRegisterFrom(out_loc);
+       vixl::aarch64::Label* adrp_label = codegen_->NewBssEntryTypePatch(cls);
+-      codegen_->EmitAdrpPlaceholder(adrp_label, temp);
+-      // Add LDR with its PC-relative Class .bss entry patch.
++      if (codegen_->UseSharedBootOatCodegen()) {
++        codegen_->EmitSharedBootOatBssHighPlaceholder(adrp_label, temp);
++      } else {
++        // Add ADRP with its PC-relative Class .bss entry patch.
++        codegen_->EmitAdrpPlaceholder(adrp_label, temp);
++      }
++      // Add LDR with its Class .bss entry patch.
+       vixl::aarch64::Label* ldr_label = codegen_->NewBssEntryTypePatch(cls, adrp_label);
+       // /* GcRoot<mirror::Class> */ out = *(base_address + offset)  /* PC-relative */
+       // All aligned loads are implicitly atomic consume operations on ARM64.
+@@ -6063,11 +6149,15 @@ void InstructionCodeGeneratorARM64::VisitLoadMethodType(HLoadMethodType* load) {
+ 
+   switch (load->GetLoadKind()) {
+     case HLoadMethodType::LoadKind::kBssEntry: {
+-      // Add ADRP with its PC-relative Class .bss entry patch.
+       vixl::aarch64::Register temp = XRegisterFrom(out_loc);
+       vixl::aarch64::Label* adrp_label = codegen_->NewMethodTypeBssEntryPatch(load);
+-      codegen_->EmitAdrpPlaceholder(adrp_label, temp);
+-      // Add LDR with its PC-relative MethodType .bss entry patch.
++      if (codegen_->UseSharedBootOatCodegen()) {
++        codegen_->EmitSharedBootOatBssHighPlaceholder(adrp_label, temp);
++      } else {
++        // Add ADRP with its PC-relative MethodType .bss entry patch.
++        codegen_->EmitAdrpPlaceholder(adrp_label, temp);
++      }
++      // Add LDR with its MethodType .bss entry patch.
+       vixl::aarch64::Label* ldr_label = codegen_->NewMethodTypeBssEntryPatch(load, adrp_label);
+       // /* GcRoot<mirror::MethodType> */ out = *(base_address + offset)  /* PC-relative */
+       // All aligned loads are implicitly atomic consume operations on ARM64.
+@@ -6173,15 +6263,19 @@ void InstructionCodeGeneratorARM64::VisitLoadString(HLoadString* load) NO_THREAD
+     case HLoadString::LoadKind::kBootImageLinkTimePcRelative: {
+       DCHECK(codegen_->GetCompilerOptions().IsBootImage() ||
+              codegen_->GetCompilerOptions().IsBootImageExtension());
+-      // Add ADRP with its PC-relative String patch.
+       const DexFile& dex_file = load->GetDexFile();
+       const dex::StringIndex string_index = load->GetStringIndex();
+       vixl::aarch64::Label* adrp_label = codegen_->NewBootImageStringPatch(dex_file, string_index);
+-      codegen_->EmitAdrpPlaceholder(adrp_label, out.X());
+-      // Add ADD with its PC-relative String patch.
+       vixl::aarch64::Label* add_label =
+           codegen_->NewBootImageStringPatch(dex_file, string_index, adrp_label);
+-      codegen_->EmitAddPlaceholder(add_label, out.X(), out.X());
++      if (codegen_->UseSharedBootOatCodegen()) {
++        codegen_->EmitSharedBootImageAddressPlaceholder(adrp_label, add_label, out.X());
++      } else {
++        // Add ADRP with its PC-relative String patch.
++        codegen_->EmitAdrpPlaceholder(adrp_label, out.X());
++        // Add ADD with its PC-relative String patch.
++        codegen_->EmitAddPlaceholder(add_label, out.X(), out.X());
++      }
+       return;
+     }
+     case HLoadString::LoadKind::kBootImageRelRo: {
+@@ -6204,13 +6298,17 @@ void InstructionCodeGeneratorARM64::VisitLoadString(HLoadString* load) NO_THREAD
+       return;
+     }
+     case HLoadString::LoadKind::kBssEntry: {
+-      // Add ADRP with its PC-relative String .bss entry patch.
+       const DexFile& dex_file = load->GetDexFile();
+       const dex::StringIndex string_index = load->GetStringIndex();
+       Register temp = XRegisterFrom(out_loc);
+       vixl::aarch64::Label* adrp_label = codegen_->NewStringBssEntryPatch(dex_file, string_index);
+-      codegen_->EmitAdrpPlaceholder(adrp_label, temp);
+-      // Add LDR with its PC-relative String .bss entry patch.
++      if (codegen_->UseSharedBootOatCodegen()) {
++        codegen_->EmitSharedBootOatBssHighPlaceholder(adrp_label, temp);
++      } else {
++        // Add ADRP with its PC-relative String .bss entry patch.
++        codegen_->EmitAdrpPlaceholder(adrp_label, temp);
++      }
++      // Add LDR with its String .bss entry patch.
+       vixl::aarch64::Label* ldr_label =
+           codegen_->NewStringBssEntryPatch(dex_file, string_index, adrp_label);
+       // /* GcRoot<mirror::String> */ out = *(base_address + offset)  /* PC-relative */
+diff --git a/compiler/optimizing/code_generator_arm64.h b/compiler/optimizing/code_generator_arm64.h
+index fd2fe1a..bfceefa 100644
+--- a/compiler/optimizing/code_generator_arm64.h
++++ b/compiler/optimizing/code_generator_arm64.h
+@@ -977,6 +977,19 @@ class CodeGeneratorARM64 : public CodeGenerator {
+                                 vixl::aarch64::Register out,
+                                 vixl::aarch64::Register base);
+ 
++  bool UseSharedBootOatCodegen() const {
++    return GetCompilerOptions().GetSharedBootOat() &&
++           (GetCompilerOptions().IsBootImage() || GetCompilerOptions().IsBootImageExtension());
++  }
++  void EmitSharedBootImageAddressPlaceholder(vixl::aarch64::Label* lo_label,
++                                             vixl::aarch64::Label* hi_label,
++                                             vixl::aarch64::Register out);
++  void EmitSharedBootImageJniEntrypointPlaceholder(vixl::aarch64::Label* lo_label,
++                                                   vixl::aarch64::Label* hi_label,
++                                                   vixl::aarch64::Register out);
++  void EmitSharedBootOatBssHighPlaceholder(vixl::aarch64::Label* fixup_label,
++                                           vixl::aarch64::Register reg);
++
+   void LoadBootImageRelRoEntry(vixl::aarch64::Register reg, uint32_t boot_image_offset);
+   void LoadBootImageAddress(vixl::aarch64::Register reg, uint32_t boot_image_reference);
+   void LoadTypeForBootImageIntrinsic(vixl::aarch64::Register reg, TypeReference type_reference);
+diff --git a/dex2oat/dex2oat.cc b/dex2oat/dex2oat.cc
+index b79703b..a475668 100644
+--- a/dex2oat/dex2oat.cc
++++ b/dex2oat/dex2oat.cc
+@@ -846,6 +846,9 @@ class Dex2Oat final {
+       compiler_options_->inline_max_code_units_ = CompilerOptions::kDefaultInlineMaxCodeUnits;
+     }
+ 
++    compiler_options_->shared_boot_oat_ =
++        shared_boot_oat_ && (IsBootImage() || IsBootImageExtension());
++
+     // Checks are all explicit until we know the architecture.
+     // Set the compilation target's implicit checks options unless explicit fault checks are enabled.
+     if (explicit_fault_checks_) {
+@@ -988,6 +991,8 @@ class Dex2Oat final {
+                           compiler_options_->enable_profile_code_);
+     key_value_store_->Put(OatHeader::kExplicitFaultChecksKey,
+                           compiler_options_->HasExplicitFaultChecks());
++    key_value_store_->Put(OatHeader::kSharedBootOatKey,
++                          compiler_options_->GetSharedBootOat());
+     if (invocation_file_.get() != -1) {
+       std::ostringstream oss;
+       for (int i = 0; i < argc; ++i) {
+@@ -1244,6 +1249,7 @@ class Dex2Oat final {
+     PaletteShouldReportDex2oatCompilation(&should_report_dex2oat_compilation_);
+     AssignTrueIfExists(args, M::ForcePaletteCompilationHooks, &should_report_dex2oat_compilation_);
+     AssignTrueIfExists(args, M::ExplicitFaultChecks, &explicit_fault_checks_);
++    AssignTrueIfExists(args, M::SharedBootOat, &shared_boot_oat_);
+ 
+     ProcessOptions(parser_options.get());
+   }
+@@ -3031,6 +3037,7 @@ class Dex2Oat final {
+   std::string no_inline_from_string_;
+   bool force_allow_oj_inlines_ = false;
+   bool explicit_fault_checks_ = Runtime::kUseExplicitFaultChecks;
++  bool shared_boot_oat_ = Runtime::kUseSharedBootOat;
+ 
+   std::vector<std::unique_ptr<linker::ElfWriter>> elf_writers_;
+   std::vector<std::unique_ptr<linker::OatWriter>> oat_writers_;
+diff --git a/dex2oat/dex2oat_options.cc b/dex2oat/dex2oat_options.cc
+index da4e741..f046632 100644
+--- a/dex2oat/dex2oat_options.cc
++++ b/dex2oat/dex2oat_options.cc
+@@ -456,6 +456,10 @@ Parser CreateDex2oatArgumentParser() {
+           .WithHelp("Emit explicit null, stack overflow, and suspend checks instead of "
+                     "signal-based implicit checks.")
+           .IntoKey(M::ExplicitFaultChecks)
++      .Define("--shared-boot-oat")
++          .WithHelp("Emit x19-relative boot.art and per-process .bss accesses so one boot.oat "
++                    "mapping can be shared across processes with different boot.art addresses.")
++          .IntoKey(M::SharedBootOat)
+       .Ignore({
+         "--comments=_",
+         "--cache-info-fd=_",  // Handled in mark_compact.cc.
+diff --git a/dex2oat/dex2oat_options.def b/dex2oat/dex2oat_options.def
+index 712f76f..2d5fffa 100644
+--- a/dex2oat/dex2oat_options.def
++++ b/dex2oat/dex2oat_options.def
+@@ -103,6 +103,7 @@ DEX2OAT_OPTIONS_KEY (Unit,                           ForceAllowOjInlines)
+ DEX2OAT_OPTIONS_KEY (std::string,                    ApexVersions)
+ DEX2OAT_OPTIONS_KEY (Unit,                           ForcePaletteCompilationHooks)
+ DEX2OAT_OPTIONS_KEY (Unit,                           ExplicitFaultChecks)
++DEX2OAT_OPTIONS_KEY (Unit,                           SharedBootOat)
+ DEX2OAT_OPTIONS_KEY (std::vector<std::string>,       PreloadedClasses)
+ DEX2OAT_OPTIONS_KEY (std::vector<int>,               PreloadedClassesFds)
+ 
+diff --git a/dex2oat/linker/arm64/relative_patcher_arm64.cc b/dex2oat/linker/arm64/relative_patcher_arm64.cc
+index 4b9b70a..16081f9 100644
+--- a/dex2oat/linker/arm64/relative_patcher_arm64.cc
++++ b/dex2oat/linker/arm64/relative_patcher_arm64.cc
+@@ -122,12 +122,12 @@ uint32_t Arm64RelativePatcher::ReserveSpace(uint32_t offset,
+   // and use it to reserve space for other linker patches.
+   size_t num_adrp = 0u;
+   DCHECK(compiled_method != nullptr);
++  ArrayRef<const uint8_t> code = compiled_method->GetQuickCode();
+   for (const LinkerPatch& patch : compiled_method->GetPatches()) {
+-    if (IsAdrpPatch(patch)) {
++    if (IsAdrpPatch(patch) && (GetInsn(code, patch.LiteralOffset()) & 0x9f000000u) == 0x90000000u) {
+       ++num_adrp;
+     }
+   }
+-  ArrayRef<const uint8_t> code = compiled_method->GetQuickCode();
+   uint32_t max_extra_space = MaxExtraSpace(num_adrp, code.size());
+   offset = ReserveSpaceInternal(offset, compiled_method, method_ref, max_extra_space);
+   if (num_adrp == 0u) {
+@@ -140,7 +140,7 @@ uint32_t Arm64RelativePatcher::ReserveSpace(uint32_t offset,
+   uint32_t thunk_offset = compiled_method->AlignCode(quick_code_offset + code.size());
+   DCHECK(compiled_method != nullptr);
+   for (const LinkerPatch& patch : compiled_method->GetPatches()) {
+-    if (IsAdrpPatch(patch)) {
++    if (IsAdrpPatch(patch) && (GetInsn(code, patch.LiteralOffset()) & 0x9f000000u) == 0x90000000u) {
+       uint32_t patch_offset = quick_code_offset + patch.LiteralOffset();
+       if (NeedsErratum843419Thunk(code, patch.LiteralOffset(), patch_offset)) {
+         adrp_thunk_locations_.emplace_back(patch_offset, thunk_offset);
+@@ -213,6 +213,61 @@ void Arm64RelativePatcher::PatchPcRelativeReference(std::vector<uint8_t>* code,
+   uint32_t literal_offset = patch.LiteralOffset();
+   uint32_t insn = GetInsn(code, literal_offset);
+   uint32_t pc_insn_offset = patch.PcInsnOffset();
++
++  // Shared boot.oat x19-relative placeholders:
++  // 1) MOVZ X16/X17, #lo16 / MOVK X16/X17, #hi16, LSL #16 for boot.art offsets (full 4 GiB range).
++  // 2) 8x ADD Xd, Xn, #0x2000 + ADD/LDR for scratch-free boot.art offsets (up to 128 MiB).
++  // 3) ADD Xd, Xn, #0x1000 + LDR/ADD for per-process .bss offsets (up to 16 MiB).
++  if (literal_offset == pc_insn_offset) {
++    if ((insn & 0xffe0001eu) == 0xd2800010u) {
++      // MOVZ X16/X17, #0 placeholder -> patch low 16 bits of boot_image_offset.
++      uint32_t imm16 = target_offset & 0xffffu;
++      insn |= (imm16 << 5);
++      SetInsn(code, literal_offset, insn);
++      return;
++    }
++    if ((insn & 0xfffffc00u) == 0x91400800u) {
++      // Scratch-free 8x ADD Xd, Xn, #2, LSL #12 chain -> patch bits [31:12] of boot_image_offset.
++      uint32_t pages = target_offset >> 12;
++      CHECK_LE(pages, 8u * 0xfffu) << "Shared boot.oat scratch-free offset exceeds 128 MiB";
++      for (uint32_t i = 0; i < 8u; ++i) {
++        uint32_t chunk = std::min(pages, 0xfffu);
++        uint32_t cur = GetInsn(code, literal_offset + i * 4u);
++        CHECK_EQ(cur & 0xfffffc00u, 0x91400800u);
++        cur = (cur & ~(0xfffu << 10)) | (chunk << 10);
++        SetInsn(code, literal_offset + i * 4u, cur);
++        pages -= chunk;
++      }
++      return;
++    }
++    if ((insn & 0xfffffc00u) == 0x91400400u) {
++      // ADD Xd, Xn, #1, LSL #12 placeholder -> patch bits [23:12] of bss_offset.
++      CHECK_LT(target_offset, 1u << 24) << "Shared boot.oat .bss offset exceeds 16 MiB";
++      uint32_t imm12 = (target_offset >> 12) & 0xfffu;
++      insn = (insn & ~(0xfffu << 10)) | (imm12 << 10);
++      SetInsn(code, literal_offset, insn);
++      return;
++    }
++  } else {
++    if ((insn & 0xffe0001eu) == 0xf2a00010u) {
++      // MOVK X16/X17, #0, LSL #16 placeholder -> patch high 16 bits of boot_image_offset.
++      uint32_t imm16 = (target_offset >> 16) & 0xffffu;
++      insn |= (imm16 << 5);
++      SetInsn(code, literal_offset, insn);
++      return;
++    }
++    uint32_t first_insn = GetInsn(code, pc_insn_offset);
++    if ((first_insn & 0xffc00000u) == 0x91400000u) {
++      // Second instruction of x19-based .bss load (ADD or LDR with scaled imm12).
++      bool wide = (insn & 0x40000000u) != 0;
++      uint32_t shift = ((insn & 0xfffffc00u) == 0x91000000u) ? 0u : (wide ? 3u : 2u);
++      uint32_t imm12 = (target_offset & 0xfffu) >> shift;
++      insn = (insn & ~(0xfffu << 10)) | (imm12 << 10);
++      SetInsn(code, literal_offset, insn);
++      return;
++    }
++  }
++
+   uint32_t disp = target_offset - ((patch_offset - literal_offset + pc_insn_offset) & ~0xfffu);
+   bool wide = (insn & 0x40000000) != 0;
+   uint32_t shift = wide ? 3u : 2u;
+diff --git a/dex2oat/linker/image_writer.h b/dex2oat/linker/image_writer.h
+index 9364e09..6e2e787 100644
+--- a/dex2oat/linker/image_writer.h
++++ b/dex2oat/linker/image_writer.h
+@@ -166,6 +166,15 @@ class ImageWriter final {
+     return reinterpret_cast<uintptr_t>(GetImageInfo(oat_index).oat_data_begin_);
+   }
+ 
++  uintptr_t GetGlobalImageBegin() const {
++    return reinterpret_cast<uintptr_t>(global_image_begin_);
++  }
++
++  uintptr_t GetBootOrGlobalImageBegin() const {
++    return boot_image_begin_ != 0u ? boot_image_begin_
++                                   : reinterpret_cast<uintptr_t>(global_image_begin_);
++  }
++
+   // Get the index of the oat file containing the dex file.
+   //
+   // This "oat_index" is used to retrieve information about the the memory layout
+diff --git a/dex2oat/linker/multi_oat_relative_patcher.h b/dex2oat/linker/multi_oat_relative_patcher.h
+index 58f2922..2a338c8 100644
+--- a/dex2oat/linker/multi_oat_relative_patcher.h
++++ b/dex2oat/linker/multi_oat_relative_patcher.h
+@@ -115,6 +115,16 @@ class MultiOatRelativePatcher final {
+     relative_patcher_->PatchPcRelativeReference(code, patch, patch_offset, target_offset);
+   }
+ 
++  // Wrapper for shared boot.oat x19-relative references where target_offset is an
++  // exact offset from boot.art or private .bss rather than from .rodata.
++  void PatchSharedBootOatReference(std::vector<uint8_t>* code,
++                                   const LinkerPatch& patch,
++                                   uint32_t patch_offset,
++                                   uint32_t target_offset) {
++    patch_offset += adjustment_;
++    relative_patcher_->PatchPcRelativeReference(code, patch, patch_offset, target_offset);
++  }
++
+   void PatchEntrypointCall(std::vector<uint8_t>* code,
+                            const LinkerPatch& patch,
+                            uint32_t patch_offset) {
+diff --git a/dex2oat/linker/oat_writer.cc b/dex2oat/linker/oat_writer.cc
+index 00699d7..9f64319 100644
+--- a/dex2oat/linker/oat_writer.cc
++++ b/dex2oat/linker/oat_writer.cc
+@@ -1694,6 +1694,18 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
+       DCHECK_OFFSET_();
+ 
+       if (!compiled_method->GetPatches().empty()) {
++        const bool shared_boot_oat = writer_->GetCompilerOptions().GetSharedBootOat();
++        auto patch_boot_or_bss_ref = [&](const LinkerPatch& p,
++                                         uint32_t lit_off,
++                                         uint32_t tgt_off) {
++          if (shared_boot_oat) {
++            writer_->relative_patcher_->PatchSharedBootOatReference(
++                &patched_code_, p, offset_ + lit_off, tgt_off);
++          } else {
++            writer_->relative_patcher_->PatchPcRelativeReference(
++                &patched_code_, p, offset_ + lit_off, tgt_off);
++          }
++        };
+         patched_code_.assign(quick_code.begin(), quick_code.end());
+         quick_code = ArrayRef<const uint8_t>(patched_code_);
+         for (const LinkerPatch& patch : compiled_method->GetPatches()) {
+@@ -1701,10 +1713,7 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
+           switch (patch.GetType()) {
+             case LinkerPatch::Type::kIntrinsicReference: {
+               uint32_t target_offset = GetTargetIntrinsicReferenceOffset(patch);
+-              writer_->relative_patcher_->PatchPcRelativeReference(&patched_code_,
+-                                                                   patch,
+-                                                                   offset_ + literal_offset,
+-                                                                   target_offset);
++              patch_boot_or_bss_ref(patch, literal_offset, target_offset);
+               break;
+             }
+             case LinkerPatch::Type::kBootImageRelRo: {
+@@ -1718,13 +1727,12 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
+               break;
+             }
+             case LinkerPatch::Type::kMethodBssEntry: {
+-              uint32_t target_offset =
+-                  writer_->bss_start_ +
++              uint32_t bss_entry_offset =
+                   writer_->bss_method_entries_.find(patch.TargetMethod())->second;
+-              writer_->relative_patcher_->PatchPcRelativeReference(&patched_code_,
+-                                                                   patch,
+-                                                                   offset_ + literal_offset,
+-                                                                   target_offset);
++              uint32_t target_offset = shared_boot_oat
++                  ? bss_entry_offset
++                  : (writer_->bss_start_ + bss_entry_offset);
++              patch_boot_or_bss_ref(patch, literal_offset, target_offset);
+               break;
+             }
+             case LinkerPatch::Type::kCallRelative: {
+@@ -1738,10 +1746,7 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
+             }
+             case LinkerPatch::Type::kStringRelative: {
+               uint32_t target_offset = GetTargetObjectOffset(GetTargetString(patch));
+-              writer_->relative_patcher_->PatchPcRelativeReference(&patched_code_,
+-                                                                   patch,
+-                                                                   offset_ + literal_offset,
+-                                                                   target_offset);
++              patch_boot_or_bss_ref(patch, literal_offset, target_offset);
+               break;
+             }
+             case LinkerPatch::Type::kStringAppImageRelRo: {
+@@ -1755,13 +1760,12 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
+               break;
+             }
+             case LinkerPatch::Type::kStringBssEntry: {
+-              uint32_t target_offset =
+-                  writer_->bss_start_ +
++              uint32_t bss_entry_offset =
+                   writer_->bss_string_entries_.find(patch.TargetString())->second;
+-              writer_->relative_patcher_->PatchPcRelativeReference(&patched_code_,
+-                                                                   patch,
+-                                                                   offset_ + literal_offset,
+-                                                                   target_offset);
++              uint32_t target_offset = shared_boot_oat
++                  ? bss_entry_offset
++                  : (writer_->bss_start_ + bss_entry_offset);
++              patch_boot_or_bss_ref(patch, literal_offset, target_offset);
+               break;
+             }
+             case LinkerPatch::Type::kMethodAppImageRelRo: {
+@@ -1775,21 +1779,17 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
+               break;
+             }
+             case LinkerPatch::Type::kMethodTypeBssEntry: {
+-              uint32_t target_offset =
+-                  writer_->bss_start_ +
++              uint32_t bss_entry_offset =
+                   writer_->bss_method_type_entries_.find(patch.TargetProto())->second;
+-              writer_->relative_patcher_->PatchPcRelativeReference(&patched_code_,
+-                                                                   patch,
+-                                                                   offset_ + literal_offset,
+-                                                                   target_offset);
++              uint32_t target_offset = shared_boot_oat
++                  ? bss_entry_offset
++                  : (writer_->bss_start_ + bss_entry_offset);
++              patch_boot_or_bss_ref(patch, literal_offset, target_offset);
+               break;
+             }
+             case LinkerPatch::Type::kTypeRelative: {
+               uint32_t target_offset = GetTargetObjectOffset(GetTargetType(patch));
+-              writer_->relative_patcher_->PatchPcRelativeReference(&patched_code_,
+-                                                                   patch,
+-                                                                   offset_ + literal_offset,
+-                                                                   target_offset);
++              patch_boot_or_bss_ref(patch, literal_offset, target_offset);
+               break;
+             }
+             case LinkerPatch::Type::kTypeAppImageRelRo: {
+@@ -1803,40 +1803,35 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
+               break;
+             }
+             case LinkerPatch::Type::kTypeBssEntry: {
+-              uint32_t target_offset =
+-                  writer_->bss_start_ + writer_->bss_type_entries_.find(patch.TargetType())->second;
+-              writer_->relative_patcher_->PatchPcRelativeReference(&patched_code_,
+-                                                                   patch,
+-                                                                   offset_ + literal_offset,
+-                                                                   target_offset);
++              uint32_t bss_entry_offset =
++                  writer_->bss_type_entries_.find(patch.TargetType())->second;
++              uint32_t target_offset = shared_boot_oat
++                  ? bss_entry_offset
++                  : (writer_->bss_start_ + bss_entry_offset);
++              patch_boot_or_bss_ref(patch, literal_offset, target_offset);
+               break;
+             }
+             case LinkerPatch::Type::kPublicTypeBssEntry: {
+-              uint32_t target_offset =
+-                  writer_->bss_start_ +
++              uint32_t bss_entry_offset =
+                   writer_->bss_public_type_entries_.find(patch.TargetType())->second;
+-              writer_->relative_patcher_->PatchPcRelativeReference(&patched_code_,
+-                                                                   patch,
+-                                                                   offset_ + literal_offset,
+-                                                                   target_offset);
++              uint32_t target_offset = shared_boot_oat
++                  ? bss_entry_offset
++                  : (writer_->bss_start_ + bss_entry_offset);
++              patch_boot_or_bss_ref(patch, literal_offset, target_offset);
+               break;
+             }
+             case LinkerPatch::Type::kPackageTypeBssEntry: {
+-              uint32_t target_offset =
+-                  writer_->bss_start_ +
++              uint32_t bss_entry_offset =
+                   writer_->bss_package_type_entries_.find(patch.TargetType())->second;
+-              writer_->relative_patcher_->PatchPcRelativeReference(&patched_code_,
+-                                                                   patch,
+-                                                                   offset_ + literal_offset,
+-                                                                   target_offset);
++              uint32_t target_offset = shared_boot_oat
++                  ? bss_entry_offset
++                  : (writer_->bss_start_ + bss_entry_offset);
++              patch_boot_or_bss_ref(patch, literal_offset, target_offset);
+               break;
+             }
+             case LinkerPatch::Type::kMethodRelative: {
+               uint32_t target_offset = GetTargetMethodOffset(GetTargetMethod(patch));
+-              writer_->relative_patcher_->PatchPcRelativeReference(&patched_code_,
+-                                                                   patch,
+-                                                                   offset_ + literal_offset,
+-                                                                   target_offset);
++              patch_boot_or_bss_ref(patch, literal_offset, target_offset);
+               break;
+             }
+             case LinkerPatch::Type::kJniEntrypointRelative: {
+@@ -1844,10 +1839,7 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
+               uint32_t target_offset =
+                   GetTargetMethodOffset(GetTargetMethod(patch)) +
+                   ArtMethod::EntryPointFromJniOffset(pointer_size_).Uint32Value();
+-              writer_->relative_patcher_->PatchPcRelativeReference(&patched_code_,
+-                                                                   patch,
+-                                                                   offset_ + literal_offset,
+-                                                                   target_offset);
++              patch_boot_or_bss_ref(patch, literal_offset, target_offset);
+               break;
+             }
+             case LinkerPatch::Type::kCallEntrypoint: {
+@@ -1980,6 +1972,10 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
+     DCHECK(writer_->GetCompilerOptions().IsBootImage());
+     const void* address =
+         writer_->image_writer_->GetIntrinsicReferenceAddress(patch.IntrinsicData());
++    if (writer_->GetCompilerOptions().GetSharedBootOat()) {
++      uintptr_t image_begin = writer_->image_writer_->GetBootOrGlobalImageBegin();
++      return dchecked_integral_cast<uint32_t>(reinterpret_cast<uintptr_t>(address) - image_begin);
++    }
+     size_t oat_index = writer_->image_writer_->GetOatIndexForDexFile(dex_file_);
+     uintptr_t oat_data_begin = writer_->image_writer_->GetOatDataBegin(oat_index);
+     // TODO: Clean up offset types. The target offset must be treated as signed.
+@@ -1990,6 +1986,10 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
+     DCHECK(writer_->GetCompilerOptions().IsBootImage() ||
+            writer_->GetCompilerOptions().IsBootImageExtension());
+     method = writer_->image_writer_->GetImageMethodAddress(method);
++    if (writer_->GetCompilerOptions().GetSharedBootOat()) {
++      uintptr_t image_begin = writer_->image_writer_->GetBootOrGlobalImageBegin();
++      return dchecked_integral_cast<uint32_t>(reinterpret_cast<uintptr_t>(method) - image_begin);
++    }
+     size_t oat_index = writer_->image_writer_->GetOatIndexForDexFile(dex_file_);
+     uintptr_t oat_data_begin = writer_->image_writer_->GetOatDataBegin(oat_index);
+     // TODO: Clean up offset types. The target offset must be treated as signed.
+@@ -2001,6 +2001,11 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
+     DCHECK(writer_->GetCompilerOptions().IsBootImage() ||
+            writer_->GetCompilerOptions().IsBootImageExtension());
+     object = writer_->image_writer_->GetImageAddress(object.Ptr());
++    if (writer_->GetCompilerOptions().GetSharedBootOat()) {
++      uintptr_t image_begin = writer_->image_writer_->GetBootOrGlobalImageBegin();
++      return dchecked_integral_cast<uint32_t>(
++          reinterpret_cast<uintptr_t>(object.Ptr()) - image_begin);
++    }
+     size_t oat_index = writer_->image_writer_->GetOatIndexForDexFile(dex_file_);
+     uintptr_t oat_data_begin = writer_->image_writer_->GetOatDataBegin(oat_index);
+     // TODO: Clean up offset types. The target offset must be treated as signed.
+diff --git a/runtime/gc/heap.cc b/runtime/gc/heap.cc
+index 271930c..86371b5 100644
+--- a/runtime/gc/heap.cc
++++ b/runtime/gc/heap.cc
+@@ -264,12 +264,16 @@ static void VerifyBootImagesContiguity(const std::vector<gc::space::ImageSpace*>
+       CHECK_GT(current_header.GetOatFileEnd(), current_header.GetOatFileBegin());
+       current_oat = current_header.GetOatFileEnd();
+     }
+-    // Check that oat files start at the end of images.
+-    CHECK_EQ(current_heap, image_spaces[i]->GetImageHeader().GetOatFileBegin());
+-    // Check that the reservation size equals the size of images and oat files.
+-    CHECK_EQ(reservation_size, static_cast<size_t>(current_oat - image_spaces[i]->Begin()));
++    // Check that oat files start at the end of images (not contiguous in shared boot.oat mode).
++    if (!Runtime::kUseSharedBootOat) {
++      CHECK_EQ(current_heap, image_spaces[i]->GetImageHeader().GetOatFileBegin());
++      // Check that the reservation size equals the size of images and oat files.
++      CHECK_EQ(reservation_size, static_cast<size_t>(current_oat - image_spaces[i]->Begin()));
++    }
+ 
+-    boot_image_size += reservation_size;
++    boot_image_size += Runtime::kUseSharedBootOat
++        ? static_cast<uint32_t>(current_heap - image_spaces[i]->Begin())
++        : reservation_size;
+     i += image_count;
+   }
+ }
+@@ -539,7 +543,12 @@ Heap::Heap(size_t initial_size,
+                                        &heap_reservation)) {
+     DCHECK_EQ(heap_reservation_size, heap_reservation.IsValid() ? heap_reservation.Size() : 0u);
+     DCHECK(!boot_image_spaces.empty());
+-    request_begin = boot_image_spaces.back()->GetImageHeader().GetOatFileEnd();
++    const space::ImageSpace* last_boot_space = boot_image_spaces.back().get();
++    uint8_t* last_boot_image_end = last_boot_space->Begin() +
++        RoundUp(last_boot_space->GetImageHeader().GetImageSize(), kElfSegmentAlignment);
++    request_begin = Runtime::kUseSharedBootOat
++        ? (heap_reservation.IsValid() ? heap_reservation.Begin() : last_boot_image_end)
++        : last_boot_space->GetImageHeader().GetOatFileEnd();
+     DCHECK_IMPLIES(heap_reservation.IsValid(), request_begin == heap_reservation.Begin())
+         << "request_begin=" << static_cast<const void*>(request_begin)
+         << " heap_reservation.Begin()=" << static_cast<const void*>(heap_reservation.Begin());
+@@ -548,8 +557,11 @@ Heap::Heap(size_t initial_size,
+       AddSpace(space.release());
+     }
+     boot_images_start_address_ = PointerToLowMemUInt32(boot_image_spaces_.front()->Begin());
+-    uint32_t boot_images_end =
+-        PointerToLowMemUInt32(boot_image_spaces_.back()->GetImageHeader().GetOatFileEnd());
++    const space::ImageSpace* last_boot_space_ptr = boot_image_spaces_.back();
++    uint32_t boot_images_end = Runtime::kUseSharedBootOat
++        ? PointerToLowMemUInt32(last_boot_space_ptr->Begin() +
++              RoundUp(last_boot_space_ptr->GetImageHeader().GetImageSize(), kElfSegmentAlignment))
++        : PointerToLowMemUInt32(last_boot_space_ptr->GetImageHeader().GetOatFileEnd());
+     boot_images_size_ = boot_images_end - boot_images_start_address_;
+     if (kIsDebugBuild) {
+       VerifyBootImagesContiguity(boot_image_spaces_);
+@@ -4852,6 +4864,14 @@ bool Heap::ObjectIsInBootImageSpace(ObjPtr<mirror::Object> obj) const {
+ }
+ 
+ bool Heap::IsInBootImageOatFile(const void* p) const {
++  if (Runtime::kUseSharedBootOat) {
++    return any_of(boot_image_spaces_.begin(),
++                  boot_image_spaces_.end(),
++                  [p](gc::space::ImageSpace* space) REQUIRES_SHARED(Locks::mutator_lock_) {
++                    const OatFile* oat_file = space->GetOatFile();
++                    return oat_file != nullptr && oat_file->Contains(p);
++                  });
++  }
+   DCHECK_EQ(IsBootImageAddress(p),
+             any_of(boot_image_spaces_.begin(),
+                    boot_image_spaces_.end(),
+diff --git a/runtime/gc/space/image_space.cc b/runtime/gc/space/image_space.cc
+index c982ce3..f17cee9 100644
+--- a/runtime/gc/space/image_space.cc
++++ b/runtime/gc/space/image_space.cc
+@@ -265,8 +265,11 @@ class ImageSpace::Relocator {
+     const ImageHeader& base_header = spaces[0]->GetImageHeader();
+     size_t base_image_space_count = base_header.GetImageSpaceCount();
+     DCHECK_LE(base_image_space_count, spaces.size());
++    uintptr_t primary_oat_diff = static_cast<uintptr_t>(
++        spaces[0]->oat_file_non_owned_->Begin() - base_header.GetOatDataBegin());
+     RelocateImage<kPointerSize>(spaces.SubArray(/*pos=*/ 0u, base_image_space_count),
+                                 base_diff64,
++                                primary_oat_diff,
+                                 &patched_objects);
+ 
+     for (size_t i = base_image_space_count, size = spaces.size(); i != size; ) {
+@@ -275,6 +278,7 @@ class ImageSpace::Relocator {
+       DCHECK_LE(ext_image_space_count, size - i);
+       RelocateImage<kPointerSize>(spaces.SubArray(/*pos=*/ i, ext_image_space_count),
+                                   base_diff64,
++                                  primary_oat_diff,
+                                   &patched_objects);
+       i += ext_image_space_count;
+     }
+@@ -285,6 +289,7 @@ class ImageSpace::Relocator {
+   template <PointerSize kPointerSize>
+   static void RelocateImage(ArrayRef<const std::unique_ptr<ImageSpace>> spaces,
+                             int64_t base_diff64,
++                            uintptr_t primary_oat_diff,
+                             gc::accounting::ContinuousSpaceBitmap* patched_objects);
+ 
+  private:
+@@ -334,7 +339,7 @@ class ImageSpace::Relocator {
+           bound_(bound),
+           base_diff_(base_diff),
+           current_diff_(current_diff) {
+-      DCHECK_IMPLIES(begin_ == bound_, base_diff == current_diff);
++      DCHECK_IMPLIES(begin_ == bound_ && !Runtime::kUseSharedBootOat, base_diff == current_diff);
+       // The bound separates the boot image range and the extension range.
+       DCHECK_LE(bound_ - begin_, size_);
+     }
+@@ -616,6 +621,7 @@ class ImageSpace::Relocator::PatchObjectVisitor final {
+ template <PointerSize kPointerSize>
+ void ImageSpace::Relocator::RelocateImage(ArrayRef<const std::unique_ptr<ImageSpace>> spaces,
+                                           int64_t base_diff64,
++                                          uintptr_t primary_oat_diff,
+                                           gc::accounting::ContinuousSpaceBitmap* patched_objects) {
+   // Note: This function visits objects of the image that's not part of the heap yet and reads
+   // only constant data from the boot image, so it does not need the mutator lock. However,
+@@ -656,8 +662,10 @@ void ImageSpace::Relocator::RelocateImage(ArrayRef<const std::unique_ptr<ImageSp
+   bool has_app_oat_files = (oat_files_end > image_begin + image_size);
+   bool is_app_image = has_app_oat_files || /* runtime image */ oat_files_end == 0u;
+ 
+-  // True if we need to fixup any pointers. We always fix up app oat file pointers.
+-  const bool fixup_image = base_diff  != 0u || image_diff != 0u || has_app_oat_files;
++  // True if we need to fixup any pointers. We always fix up app oat file pointers
++  // and shared boot.oat code pointers whose oat_diff differs from image_diff.
++  const bool fixup_image = base_diff != 0u || image_diff != 0u || has_app_oat_files ||
++      Runtime::kUseSharedBootOat;
+   if (!fixup_image) {
+     // Nothing to fix up.
+     return;
+@@ -705,7 +713,9 @@ void ImageSpace::Relocator::RelocateImage(ArrayRef<const std::unique_ptr<ImageSp
+       // For app image, the `patched_objects` does not cover the primary boot image.
+     }
+ 
+-    // Calculate oat file diff before patching the image header.
++    // Calculate oat file diff and original oat begin before patching the image header.
++    const uintptr_t orig_oat_begin =
++        reinterpret_cast<uintptr_t>(image_header.GetOatFileBegin());
+     uintptr_t oat_diff = static_cast<uintptr_t>(
+         space->oat_file_non_owned_->Begin() - space->GetImageHeader().GetOatDataBegin());
+ 
+@@ -728,8 +738,10 @@ void ImageSpace::Relocator::RelocateImage(ArrayRef<const std::unique_ptr<ImageSp
+     }
+     {
+       TimingLogger::ScopedTiming timing("Fixup methods", &logger);
++      const uintptr_t code_base_diff =
++          Runtime::kUseSharedBootOat ? primary_oat_diff : base_diff;
+       SplitRangeRelocateVisitor forward_code(
+-          source_begin, oat_source_size, image_begin, base_diff, oat_diff);
++          source_begin, oat_source_size, image_begin, code_base_diff, oat_diff);
+       VLOG(image) << "Code forwarding: " << Dumpable<SplitRangeRelocateVisitor>(forward_code);
+       PatchObjectVisitor<kPointerSize, SplitRangeRelocateVisitor> patch_code_visitor(forward_code);
+       image_header.VisitPackedArtMethods(
+@@ -740,8 +752,18 @@ void ImageSpace::Relocator::RelocateImage(ArrayRef<const std::unique_ptr<ImageSp
+                 &method, ArtMethod::EntryPointFromQuickCompiledCodeOffset(kPointerSize));
+             if (UNLIKELY(method.IsRuntimeMethod())) {
+               DCHECK(method.GetDeclaringClass<kWithoutReadBarrier>() == nullptr);
+-              // Patch IMT conflict table pointer if any.
+-              patch_object_visitor.PatchNativePointer(data_address);
++              // Runtime methods hold either an IMT conflict table (in boot.art) or, for
++              // resolution_method, the JNI critical dlsym trampoline (in boot.oat).
++              using StorageType =
++                  std::conditional_t<kPointerSize == PointerSize::k64, uint64_t, uint32_t>;
++              uintptr_t raw_data =
++                  static_cast<uintptr_t>(*reinterpret_cast<const StorageType*>(data_address));
++              if (Runtime::kUseSharedBootOat && raw_data >= orig_oat_begin &&
++                  raw_data - source_begin < oat_source_size) {
++                patch_code_visitor.PatchNativePointer(data_address);
++              } else {
++                patch_object_visitor.PatchNativePointer(data_address);
++              }
+               // Patch entrypoint. Transition methods (in primary boot image) have null entrypoint.
+               patch_code_visitor.PatchNativePointer(entrypoint_address);
+             } else {
+@@ -749,9 +771,14 @@ void ImageSpace::Relocator::RelocateImage(ArrayRef<const std::unique_ptr<ImageSp
+               uint32_t access_flags = method.GetAccessFlags();
+               if (ArtMethod::IsNative(access_flags)) {
+                 DCHECK(ArtMethod::IsInvokable(access_flags));
+-                // Unlinked JNI entrypoint points to a trampoline in the boot image.
+-                patch_boot_image_visitor.template PatchNativePointer</*kMayBeNull=*/ false>(
+-                    data_address);
++                // Unlinked JNI entrypoint points to a trampoline in the primary boot.oat.
++                if (Runtime::kUseSharedBootOat) {
++                  patch_code_visitor.template PatchNativePointer</*kMayBeNull=*/ false>(
++                      data_address);
++                } else {
++                  patch_boot_image_visitor.template PatchNativePointer</*kMayBeNull=*/ false>(
++                      data_address);
++                }
+               } else if (ArtMethod::IsInvokable(access_flags)) {
+                 // The code item offset shall be changed to code item pointer by `ClassLinker`.
+                 // TODO: Can we do this here to reduce the work we do with the mutator lock held?
+@@ -988,10 +1015,18 @@ class ImageSpace::Loader {
+                                                           space->Begin(),
+                                                           image_header.GetImageSize()));
+         ArrayRef<const std::unique_ptr<ImageSpace>> spaces(&space, 1u);
++        const OatFile* primary_boot_oat = boot_image_spaces.front()->GetOatFile();
++        uintptr_t primary_oat_diff = (primary_boot_oat != nullptr)
++            ? static_cast<uintptr_t>(
++                  primary_boot_oat->Begin() -
++                  boot_image_spaces.front()->GetImageHeader().GetOatDataBegin())
++            : static_cast<uintptr_t>(base_diff64);
+         if (pointer_size == PointerSize::k64) {
+-          Relocator::RelocateImage<PointerSize::k64>(spaces, base_diff64, &patched_objects);
++          Relocator::RelocateImage<PointerSize::k64>(
++              spaces, base_diff64, primary_oat_diff, &patched_objects);
+         } else {
+-          Relocator::RelocateImage<PointerSize::k32>(spaces, base_diff64, &patched_objects);
++          Relocator::RelocateImage<PointerSize::k32>(
++              spaces, base_diff64, primary_oat_diff, &patched_objects);
+         }
+       }
+ 
+@@ -2586,6 +2621,7 @@ class ImageSpace::BootImageLoader {
+       std::string oat_filename =
+           ImageHeader::GetOatLocationFromImageLocation(space->GetImageFilename());
+ 
++      MemMap* oat_reservation = Runtime::kUseSharedBootOat ? nullptr : image_reservation;
+       DCHECK_EQ(vdex_fd.get() != -1, oat_fd.get() != -1);
+       if (vdex_fd.get() == -1) {
+         oat_file.reset(OatFile::Open(/*zip_fd=*/-1,
+@@ -2595,7 +2631,7 @@ class ImageSpace::BootImageLoader {
+                                      /*low_4gb=*/false,
+                                      dex_filenames,
+                                      dex_files,
+-                                     image_reservation,
++                                     oat_reservation,
+                                      error_msg));
+       } else {
+         oat_file.reset(OatFile::Open(/*zip_fd=*/-1,
+@@ -2606,7 +2642,7 @@ class ImageSpace::BootImageLoader {
+                                      /*low_4gb=*/false,
+                                      dex_filenames,
+                                      dex_files,
+-                                     image_reservation,
++                                     oat_reservation,
+                                      error_msg));
+         // We no longer need the file descriptors and they will be closed by
+         // the unique_fd destructor when we leave this function.
+@@ -2628,6 +2664,15 @@ class ImageSpace::BootImageLoader {
+             Runtime::kUseExplicitFaultChecks);
+         return false;
+       }
++      if (oat_file->GetOatHeader().GetKeyValueStoreSize() != 0u &&
++          oat_file->GetOatHeader().IsSharedBootOat() != Runtime::kUseSharedBootOat) {
++        *error_msg = StringPrintf(
++            "Oat file '%s' shared boot oat mismatch (oat: %d, runtime: %d)",
++            oat_filename.c_str(),
++            oat_file->GetOatHeader().IsSharedBootOat(),
++            Runtime::kUseSharedBootOat);
++        return false;
++      }
+       const ImageHeader& image_header = space->GetImageHeader();
+       uint32_t oat_checksum = oat_file->GetOatHeader().GetChecksum();
+       uint32_t image_oat_checksum = image_header.GetOatChecksum();
+@@ -2687,7 +2732,7 @@ class ImageSpace::BootImageLoader {
+       ptrdiff_t relocation_diff = space->Begin() - image_header.GetImageBegin();
+       CHECK(image_header.GetOatDataBegin() != nullptr);
+       uint8_t* oat_data_begin = image_header.GetOatDataBegin() + relocation_diff;
+-      if (oat_file->Begin() != oat_data_begin) {
++      if (!Runtime::kUseSharedBootOat && oat_file->Begin() != oat_data_begin) {
+         *error_msg = StringPrintf("Oat file '%s' referenced from image %s has unexpected begin"
+                                       " %p v. %p",
+                                   oat_filename.c_str(),
+@@ -2696,6 +2741,11 @@ class ImageSpace::BootImageLoader {
+                                   oat_data_begin);
+         return false;
+       }
++      if (Runtime::kUseSharedBootOat && executable_) {
++        if (!oat_file->SetupPrivateBss(error_msg)) {
++          return false;
++        }
++      }
+     }
+     if (validate_oat_file) {
+       TimingLogger::ScopedTiming timing("ValidateOatFile", logger);
+@@ -2919,14 +2969,23 @@ class ImageSpace::BootImageLoader {
+     DCHECK_ALIGNED(extra_reservation_size, kElfSegmentAlignment);
+     DCHECK(!extra_reservation->IsValid());
+     size_t expected_size = image_reservation->IsValid() ? image_reservation->Size() : 0u;
+-    if (extra_reservation_size != expected_size) {
++    if (!Runtime::kUseSharedBootOat && extra_reservation_size != expected_size) {
+       *error_msg = StringPrintf("Image reservation mismatch after loading boot image: %zu != %zu",
+                                 extra_reservation_size,
+                                 expected_size);
+       return false;
+     }
++    if (Runtime::kUseSharedBootOat && extra_reservation_size > expected_size) {
++      *error_msg = StringPrintf("Insufficient image reservation for extra reservation: %zu > %zu",
++                                extra_reservation_size,
++                                expected_size);
++      return false;
++    }
+     if (extra_reservation_size != 0u) {
+       DCHECK(image_reservation->IsValid());
++      if (Runtime::kUseSharedBootOat && expected_size > extra_reservation_size) {
++        image_reservation->SetSize(extra_reservation_size);
++      }
+       DCHECK_EQ(extra_reservation_size, image_reservation->Size());
+       *extra_reservation = image_reservation->RemapAtEnd(image_reservation->Begin(),
+                                                          "Boot image extra reservation",
+@@ -2935,6 +2994,8 @@ class ImageSpace::BootImageLoader {
+       if (!extra_reservation->IsValid()) {
+         return false;
+       }
++    } else if (Runtime::kUseSharedBootOat && image_reservation->IsValid()) {
++      image_reservation->Reset();
+     }
+     DCHECK(!image_reservation->IsValid());
+     return true;
+@@ -3245,6 +3306,14 @@ bool ImageSpace::ValidateOatFile(const OatFile& oat_file,
+           Runtime::kUseExplicitFaultChecks);
+       return false;
+     }
++
++    if (oat_file.GetOatHeader().IsSharedBootOat() != Runtime::kUseSharedBootOat) {
++      *error_msg = ART_FORMAT(
++          "ValidateOatFile shared boot oat mismatch (oat file: {}, runtime: {})",
++          oat_file.GetOatHeader().IsSharedBootOat(),
++          Runtime::kUseSharedBootOat);
++      return false;
++    }
+   }
+ 
+   size_t dex_file_index = 0;  // Counts only primary dex files.
+diff --git a/runtime/oat/oat.cc b/runtime/oat/oat.cc
+index c71db17..c9a32a2 100644
+--- a/runtime/oat/oat.cc
++++ b/runtime/oat/oat.cc
+@@ -485,6 +485,8 @@ bool OatHeader::IsProfileCodeEnabled() const { return IsKeyEnabled(kEnableProfil
+ 
+ bool OatHeader::HasExplicitFaultChecks() const { return IsKeyEnabled(kExplicitFaultChecksKey); }
+ 
++bool OatHeader::IsSharedBootOat() const { return IsKeyEnabled(kSharedBootOatKey); }
++
+ CompilerFilter::Filter OatHeader::GetCompilerFilter() const {
+   CompilerFilter::Filter filter;
+   const char* key_value = GetStoreValueByKey(kCompilerFilter);
+diff --git a/runtime/oat/oat.h b/runtime/oat/oat.h
+index c0fd69d..9046650 100644
+--- a/runtime/oat/oat.h
++++ b/runtime/oat/oat.h
+@@ -66,6 +66,7 @@ class EXPORT PACKED(4) OatHeader {
+   static constexpr const char* kAssumeValueSdkIntKey = "assume-value-sdk-int";
+   static constexpr const char* kEnableProfileCodeKey = "enable-profile-code";
+   static constexpr const char* kExplicitFaultChecksKey = "explicit-fault-checks";
++  static constexpr const char* kSharedBootOatKey = "shared-boot-oat";
+ 
+   // Fields listed here are key value store fields that are deterministic across hosts and devices,
+   // meaning they should have exactly the same value when the oat file is generated on different
+@@ -77,7 +78,7 @@ class EXPORT PACKED(4) OatHeader {
+   // excluded from the oat checksum computation. This makes the oat checksum deterministic across
+   // hosts and devices, which is important for Cloud Compilation, where we generate an oat file on a
+   // host and use it on a device.
+-  static constexpr std::array<std::string_view, 12> kDeterministicFields{kDebuggableKey,
++  static constexpr std::array<std::string_view, 13> kDeterministicFields{kDebuggableKey,
+                                                                          kNativeDebuggableKey,
+                                                                          kCompilerFilter,
+                                                                          kClassPathKey,
+@@ -88,7 +89,8 @@ class EXPORT PACKED(4) OatHeader {
+                                                                          kRequiresImage,
+                                                                          kAssumeValueSdkIntKey,
+                                                                          kEnableProfileCodeKey,
+-                                                                         kExplicitFaultChecksKey};
++                                                                         kExplicitFaultChecksKey,
++                                                                         kSharedBootOatKey};
+ 
+   static constexpr std::array<std::pair<std::string_view, size_t>, 2>
+       kNonDeterministicFieldsAndLengths{
+@@ -196,6 +198,7 @@ class EXPORT PACKED(4) OatHeader {
+   uint32_t GetAssumeValueSdkInt() const;
+   bool IsProfileCodeEnabled() const;
+   bool HasExplicitFaultChecks() const;
++  bool IsSharedBootOat() const;
+ 
+   const uint8_t* GetOatAddress(StubType type) const;
+ 
+diff --git a/runtime/oat/oat_file.cc b/runtime/oat/oat_file.cc
+index 069e9a0..b36b041 100644
+--- a/runtime/oat/oat_file.cc
++++ b/runtime/oat/oat_file.cc
+@@ -2659,6 +2659,34 @@ static void DCheckIndexToBssMapping(const OatFile* oat_file,
+   }
+ }
+ 
++bool OatFile::SetupPrivateBss(/*out*/ std::string* error_msg) {
++  const size_t bss_size = BssSize();
++  if (bss_size == 0u) {
++    return true;
++  }
++  const size_t aligned_size = RoundUp(bss_size, gPageSize);
++  MemMap bss_map = MemMap::MapAnonymous("shared boot oat private bss",
++                                        aligned_size,
++                                        PROT_READ | PROT_WRITE,
++                                        /*low_4gb=*/ false,
++                                        error_msg);
++  if (!bss_map.IsValid()) {
++    return false;
++  }
++  uint8_t* const old_begin = bss_begin_;
++  uint8_t* const new_begin = bss_map.Begin();
++  auto rebase = [old_begin, new_begin](uint8_t* ptr) -> uint8_t* {
++    return (ptr != nullptr) ? (new_begin + (ptr - old_begin)) : nullptr;
++  };
++  bss_begin_ = new_begin;
++  bss_end_ = new_begin + bss_size;
++  bss_methods_ = rebase(bss_methods_);
++  bss_roots_ = rebase(bss_roots_);
++  bss_strings_ = rebase(bss_strings_);
++  private_bss_mem_map_ = std::make_unique<MemMap>(std::move(bss_map));
++  return true;
++}
++
+ void OatFile::InitializeRelocations(ArtMethod* resolution_method,
+                                     const void* boot_image_begin,
+                                     const void* app_image_begin) const {
+diff --git a/runtime/oat/oat_file.h b/runtime/oat/oat_file.h
+index 1e6544a..d9dc75f 100644
+--- a/runtime/oat/oat_file.h
++++ b/runtime/oat/oat_file.h
+@@ -402,6 +402,10 @@ class OatFile {
+                              const void* boot_image_begin,
+                              const void* app_image_begin = nullptr) const;
+ 
++  // Allocate a process-private writable .bss mapping and redirect bss_* pointers into it.
++  // Used when sharing a single boot.oat RX mapping across multiple processes.
++  bool SetupPrivateBss(/*out*/ std::string* error_msg);
++
+   // Finds the associated oat class for a dex_file and descriptor. Returns an invalid OatClass on
+   // error and sets found to false.
+   EXPORT static OatClass FindOatClass(const DexFile& dex_file, uint16_t class_def_idx, bool* found);
+@@ -479,6 +483,9 @@ class OatFile {
+   // Pointer to the beginning of the strings in the .bss section, if present, otherwise null.
+   uint8_t* bss_strings_;
+ 
++  // Optional process-private anonymous RW .bss backing for shared boot.oat mappings.
++  std::unique_ptr<MemMap> private_bss_mem_map_;
++
+   // Was this oat_file loaded executable?
+   const bool is_executable_;
+ 
+diff --git a/runtime/runtime.h b/runtime/runtime.h
+index 040a24e..8915d38 100644
+--- a/runtime/runtime.h
++++ b/runtime/runtime.h
+@@ -1185,6 +1185,12 @@ class Runtime {
+   static constexpr bool kUseExplicitFaultChecks = false;
+ #endif
+ 
++#ifdef ART_SHARED_BOOT_OAT
++  static constexpr bool kUseSharedBootOat = true;
++#else
++  static constexpr bool kUseSharedBootOat = false;
++#endif
++
+   bool HasExplicitFaultChecks() const {
+     return !implicit_null_checks_ && !implicit_so_checks_ && !implicit_suspend_checks_;
+   }
+diff --git a/runtime/thread.cc b/runtime/thread.cc
+index c3a28d5..cf0d257 100644
+--- a/runtime/thread.cc
++++ b/runtime/thread.cc
+@@ -73,6 +73,7 @@
+ #include "gc/accounting/heap_bitmap-inl.h"
+ #include "gc/allocator/rosalloc.h"
+ #include "gc/heap.h"
++#include "gc/space/image_space.h"
+ #include "gc/space/space-inl.h"
+ #include "gc_root.h"
+ #include "handle.h"
+@@ -83,6 +84,7 @@
+ #include "interpreter/interpreter.h"
+ #include "interpreter/shadow_frame-inl.h"
+ #include "java_frame_root_info.h"
++#include "oat/oat_file.h"
+ #include "jni/indirect_reference_table-inl.h"
+ #include "jni/java_vm_ext.h"
+ #include "jni/jni_internal.h"
+@@ -175,7 +177,18 @@ static constexpr bool kVerifyImageObjectsMarked = kIsDebugBuild;
+ static const char* kThreadNameDuringStartup = "<native thread without managed peer>";
+ 
+ void Thread::InitCardTable() {
+-  tlsPtr_.card_table = Runtime::Current()->GetHeap()->GetCardTable()->GetBiasedBegin();
++  gc::Heap* heap = Runtime::Current()->GetHeap();
++  tlsPtr_.card_table = heap->GetCardTable()->GetBiasedBegin();
++  const std::vector<gc::space::ImageSpace*>& boot_spaces = heap->GetBootImageSpaces();
++  if (!boot_spaces.empty()) {
++    tlsPtr_.boot_image_begin = boot_spaces.front()->Begin();
++    const OatFile* primary_oat = boot_spaces.front()->GetOatFile();
++    tlsPtr_.boot_oat_bss_begin =
++        (primary_oat != nullptr) ? const_cast<uint8_t*>(primary_oat->BssBegin()) : nullptr;
++  } else {
++    tlsPtr_.boot_image_begin = nullptr;
++    tlsPtr_.boot_oat_bss_begin = nullptr;
++  }
+ }
+ 
+ static void UnimplementedEntryPoint() {
+diff --git a/runtime/thread.h b/runtime/thread.h
+index 19390e4..6f74a82 100644
+--- a/runtime/thread.h
++++ b/runtime/thread.h
+@@ -1361,6 +1361,18 @@ class EXPORT Thread {
+         OFFSETOF_MEMBER(tls_ptr_sized_values, stack_end));
+   }
+ 
++  template<PointerSize pointer_size>
++  static constexpr ThreadOffset<pointer_size> BootImageBeginOffset() {
++    return ThreadOffsetFromTlsPtr<pointer_size>(
++        OFFSETOF_MEMBER(tls_ptr_sized_values, boot_image_begin));
++  }
++
++  template<PointerSize pointer_size>
++  static constexpr ThreadOffset<pointer_size> BootOatBssBeginOffset() {
++    return ThreadOffsetFromTlsPtr<pointer_size>(
++        OFFSETOF_MEMBER(tls_ptr_sized_values, boot_oat_bss_begin));
++  }
++
+   template<PointerSize pointer_size>
+   static constexpr ThreadOffset<pointer_size> JniEnvOffset() {
+     return ThreadOffsetFromTlsPtr<pointer_size>(
+@@ -2457,7 +2469,9 @@ class EXPORT Thread {
+           sim_data(),
+ #endif
+           current_peer(nullptr),
+-          mounted_virtual_thread_data(nullptr) {
++          mounted_virtual_thread_data(nullptr),
++          boot_image_begin(nullptr),
++          boot_oat_bss_begin(nullptr) {
+       std::fill(held_mutexes, held_mutexes + kLockLevelCount, nullptr);
+     }
+ 
+@@ -2680,6 +2694,13 @@ class EXPORT Thread {
+     //    provides a useful hint whether a virtual thread is mounted on another platform thread, but
+     //    it is not reliable.
+     std::atomic<MountedVirtualThreadData*> mounted_virtual_thread_data;
++
++    // Base address of this process's primary boot.art ImageSpace (used by shared boot.oat
++    // code via x19 to materialize boot image object/ArtMethod addresses).
++    uint8_t* boot_image_begin;
++
++    // Base address of this process's private .bss mapping for the shared boot.oat.
++    uint8_t* boot_oat_bss_begin;
+   } tlsPtr_;
+ 
+   // Small thread-local cache to be used from the interpreter.
+diff --git a/tools/cpp-define-generator/thread.def b/tools/cpp-define-generator/thread.def
+index 5c37054..68b34bb 100644
+--- a/tools/cpp-define-generator/thread.def
++++ b/tools/cpp-define-generator/thread.def
+@@ -58,6 +58,10 @@ ASM_DEFINE(THREAD_SELF_OFFSET,
+            art::Thread::SelfOffset<art::kRuntimePointerSize>().Int32Value())
+ ASM_DEFINE(THREAD_STACK_END_OFFSET,
+            art::Thread::StackEndOffset<art::kRuntimePointerSize>().Int32Value())
++ASM_DEFINE(THREAD_BOOT_IMAGE_BEGIN_OFFSET,
++           art::Thread::BootImageBeginOffset<art::kRuntimePointerSize>().Int32Value())
++ASM_DEFINE(THREAD_BOOT_OAT_BSS_BEGIN_OFFSET,
++           art::Thread::BootOatBssBeginOffset<art::kRuntimePointerSize>().Int32Value())
+ ASM_DEFINE(THREAD_SUSPEND_OR_CHECKPOINT_REQUEST,
+            art::Thread::SuspendOrCheckpointRequestFlags())
+ ASM_DEFINE(THREAD_SUSPEND_REQUEST,
+-- 
+2.56.1
+

@@ -1,0 +1,217 @@
+fuse: copy straight to and from programs without an MMU
+
+Reading a request from /dev/fuse looked up the pages of the buffer with
+get_user_pages(), which knows no areas here and answered -EFAULT. The media
+provider then gave up its file system and vold began again every 15 seconds,
+and no app could reach a file of the user. Listing a directory put pages in a
+row with vm_map_ram(), which is a BUG() here.
+
+diff --git a/fs/fuse/dev.c b/fs/fuse/dev.c
+index edeecb1..accf414 100644
+--- a/fs/fuse/dev.c
++++ b/fs/fuse/dev.c
+@@ -932,6 +932,16 @@ static int fuse_copy_fill(struct fuse_copy_state *cs)
+ 			cs->pipebufs++;
+ 			cs->nr_segs++;
+ 		}
++#ifndef CONFIG_MMU
++	} else {
++		if (cs->fault)
++			return -EFAULT;
++		cs->len = min_t(size_t, iov_iter_count(cs->iter), PAGE_SIZE);
++		if (!cs->len)
++			return -EIO;
++		cs->offset = 0;
++	}
++#else
+ 	} else {
+ 		size_t off;
+ 		err = iov_iter_get_pages2(cs->iter, &page, PAGE_SIZE, 1, &off);
+@@ -943,14 +953,46 @@ static int fuse_copy_fill(struct fuse_copy_state *cs)
+ 		cs->offset = off;
+ 		cs->pg = page;
+ 	}
++#endif
+ 
+ 	return lock_request(cs->req);
+ }
+ 
++#ifndef CONFIG_MMU
++/*
++ * Without an MMU nobody can look up the pages behind a program's address, so
++ * the bytes go straight to and from it. After a fault nothing more is copied,
++ * and fuse_copy_fill(), which is asked for the rest, says so.
++ */
++static unsigned int fuse_copy_direct(struct fuse_copy_state *cs, void *val, unsigned int want)
++{
++	size_t n = want;
++
++	if (!val)
++		iov_iter_advance(cs->iter, want);
++	else if (cs->write)
++		n = copy_to_iter(val, want, cs->iter);
++	else
++		n = copy_from_iter(val, want, cs->iter);
++	if (n != want)
++		cs->fault = true;
++	return n;
++}
++#endif
++
+ /* Do as much copy to/from userspace buffer as we can */
+ static int fuse_copy_do(struct fuse_copy_state *cs, void **val, unsigned *size)
+ {
+ 	unsigned ncpy = min(*size, cs->len);
++#ifndef CONFIG_MMU
++	if (cs->iter) {
++		ncpy = fuse_copy_direct(cs, val ? *val : NULL, ncpy);
++		if (val)
++			*val += ncpy;
++		if (cs->fault)
++			cs->len = ncpy;
++	} else
++#endif
+ 	if (val) {
+ 		void *pgaddr = kmap_local_page(cs->pg);
+ 		void *buf = pgaddr + cs->offset;
+diff --git a/fs/fuse/file.c b/fs/fuse/file.c
+index 8afddf6..44d2e17 100644
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -1615,6 +1615,53 @@ static int fuse_get_user_pages(struct fuse_args_pages *ap, struct iov_iter *ii,
+ 	return ret < 0 ? ret : 0;
+ }
+ 
++#ifndef CONFIG_MMU
++/*
++ * The pages of a program's buffer cannot be looked up without an MMU: such a
++ * request goes through memory of the kernel's, piece by piece.
++ */
++static ssize_t fuse_direct_io_bounce(struct fuse_io_priv *io, struct iov_iter *iter,
++				     loff_t *ppos, int flags)
++{
++	const bool write = flags & FUSE_DIO_WRITE;
++	const size_t piece = min_t(size_t, iov_iter_count(iter), SZ_256K);
++	ssize_t res = 0, err = 0;
++	void *buf;
++
++	if (io->async)
++		return -EINVAL;
++	if (!piece)
++		return 0;
++	buf = kvmalloc(piece, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	while (iov_iter_count(iter)) {
++		struct kvec kv = { .iov_base = buf, .iov_len = min(iov_iter_count(iter), piece) };
++		struct iov_iter ki;
++
++		if (write && !copy_from_iter_full(buf, kv.iov_len, iter)) {
++			err = -EFAULT;
++			break;
++		}
++		iov_iter_kvec(&ki, write ? ITER_SOURCE : ITER_DEST, &kv, 1, kv.iov_len);
++		err = fuse_direct_io(io, &ki, ppos, flags);
++		if (write && err < (ssize_t)kv.iov_len)
++			iov_iter_revert(iter, kv.iov_len - max_t(ssize_t, err, 0));
++		if (err <= 0)
++			break;
++		if (!write && copy_to_iter(buf, err, iter) != err) {
++			err = -EFAULT;
++			break;
++		}
++		res += err;
++		if (err < kv.iov_len)
++			break;
++	}
++	kvfree(buf);
++	return res > 0 ? res : err;
++}
++#endif
++
+ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
+ 		       loff_t *ppos, int flags)
+ {
+@@ -1636,6 +1683,11 @@ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
+ 	unsigned int max_pages;
+ 	bool fopen_direct_io = ff->open_flags & FOPEN_DIRECT_IO;
+ 
++#ifndef CONFIG_MMU
++	if (user_backed_iter(iter))
++		return fuse_direct_io_bounce(io, iter, ppos, flags);
++#endif
++
+ 	max_pages = iov_iter_npages(iter, fc->max_pages);
+ 	ia = fuse_io_alloc(io, max_pages);
+ 	if (!ia)
+diff --git a/fs/fuse/fuse_dev_i.h b/fs/fuse/fuse_dev_i.h
+index 7da505a..f557505 100644
+--- a/fs/fuse/fuse_dev_i.h
++++ b/fs/fuse/fuse_dev_i.h
+@@ -34,6 +34,9 @@ struct fuse_copy_state {
+ 	bool write:1;
+ 	bool move_folios:1;
+ 	bool is_uring:1;
++#ifndef CONFIG_MMU
++	bool fault:1;	/* the program's buffer could not be read or written */
++#endif
+ 	struct {
+ 		unsigned int copied_sz; /* copied size into the user buffer */
+ 	} ring;
+diff --git a/fs/fuse/readdir.c b/fs/fuse/readdir.c
+index fec49bc..dbc7902 100644
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -389,6 +389,34 @@ static struct page **fuse_readdir_alloc_buf(struct fuse_args_pages *ap, size_t *
+ 	return NULL;
+ }
+ 
++#ifdef CONFIG_MMU
++static void *fuse_readdir_map(struct page **pages, unsigned int count, size_t len)
++{
++	return vm_map_ram(pages, count, -1);
++}
++
++static void fuse_readdir_unmap(void *buf, unsigned int count)
++{
++	vm_unmap_ram(buf, count);
++}
++#else
++/* Pages cannot be put in a row without an MMU, but their contents can. */
++static void *fuse_readdir_map(struct page **pages, unsigned int count, size_t len)
++{
++	char *buf = kvmalloc(len, GFP_KERNEL);
++	size_t at;
++
++	for (at = 0; buf && at < len; at += PAGE_SIZE)
++		memcpy_from_page(buf + at, pages[at >> PAGE_SHIFT], 0, min_t(size_t, len - at, PAGE_SIZE));
++	return buf;
++}
++
++static void fuse_readdir_unmap(void *buf, unsigned int count)
++{
++	kvfree(buf);
++}
++#endif
++
+ static int fuse_readdir_uncached(struct file *file, struct dir_context *ctx)
+ {
+ 	int plus;
+@@ -432,7 +460,7 @@ static int fuse_readdir_uncached(struct file *file, struct dir_context *ctx)
+ 		goto out;
+ 	}
+ 
+-	buf = vm_map_ram(pages, ap->num_folios, -1);
++	buf = fuse_readdir_map(pages, ap->num_folios, res);
+ 	if (!buf) {
+ 		res = -ENOMEM;
+ 	} else {
+@@ -441,7 +469,7 @@ static int fuse_readdir_uncached(struct file *file, struct dir_context *ctx)
+ 		else
+ 			res = parse_dirfile(buf, res, file, ctx);
+ 
+-		vm_unmap_ram(buf, ap->num_folios);
++		fuse_readdir_unmap(buf, ap->num_folios);
+ 	}
+ out:
+ 	kfree(ap->folios);

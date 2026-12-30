@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Disk selection for ART runtime tests (WP23 step 6/7): dalvikvm64, BCP JARs, ICU, tzdata.
+# Project maintainer: EreCore (Dean Schroeder)
+
+include ../../tools/disk/selection/start.txt
+size 640
+
+# --- ART, i18n, and Conscrypt modules (patched ART binaries/libs overlaid via --over)
+module com.android.art
+module com.android.i18n
+module com.android.conscrypt
+
+# --- Boot classpath framework JARs (matching tools/art/bootimage.sh)
+file /system/framework/framework.jar
+file /system/framework/framework-graphics.jar
+file /system/framework/framework-location.jar
+file /system/framework/ext.jar
+file /system/framework/telephony-common.jar
+file /system/framework/voip-common.jar
+file /system/framework/ims-common.jar
+file /system/framework/framework-ondeviceintelligence-platform.jar
+
+# --- Required writable directories for ART
+folder /data/dalvik-cache 0771 1000 1000 u:object_r:dalvikcache_data_file:s0
+folder /data/local 0751 2000 2000 u:object_r:shell_data_file:s0
+folder /data/local/tmp 0771 2000 2000 u:object_r:shell_data_file:s0
+
+# --- Libraries loaded dynamically by ART / libartpalette / stats
+load libartpalette-system.so libstatssocket.so libstatspull.so heapprofd_client_api.so
+
+# --- Optional/debug/plugin libraries referenced by strings in ART libs
+missing libagent.so          # JVMTI agent example name in libart.so
+missing libandroid_runtime.so # only needed by app_process64/Zygote, not standalone dalvikvm64
+missing libartbased.so       # debug build of libartbase.so
+missing libartd.so           # debug build of libart.so
+missing libdexfiled.so       # debug build of libdexfile.so
+missing libopenjdkd.so       # debug build of libopenjdk.so
+missing libopenjdkjvmd.so    # debug build of libopenjdkjvm.so
+missing libopenjdkjvmtid.so  # debug build of libopenjdkjvmti.so
+missing libadbconnectiond.so # debug build of libadbconnection.so
+missing libperfetto_hprofd.so # debug build of libperfetto_hprof.so
+missing libplugin.so         # runtime plugin example name in libart.so
+missing libsobridge.so       # optional native-bridge implementation name in libnativeloader.so
+missing libwalkstack.so      # optional native-bridge unwind library name in libnativeloader.so
+
+no32bit # runtime executes 64-bit ARM64 only

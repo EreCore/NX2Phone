@@ -1,0 +1,236 @@
+From 7aa6876d3ad714d524b9bafb0b4b691b4e4a0a50 Mon Sep 17 00:00:00 2001
+From: Anti-Gravity <agy@localhost>
+Date: Fri, 25 Dec 2026 14:47:31 +0100
+Subject: [PATCH 3/5] art: add explicit null and stack overflow checks to
+ arm64ng nterp
+
+Guard all 6 implicit fault sites in arm64ng nterp behind
+ART_USE_EXPLICIT_FAULT_CHECKS:
+- op_aget* and op_aput* (array.S): explicit cbz w0, common_errNullObject;
+  move tail dispatch of op_aget_wide and op_aget_object to existing slow
+  paths so every handler stays within the 64-byte slot limit.
+- invoke_interface* and invoke_virtual* (invoke.S): explicit cbz w1,
+  common_errNullObject; move IMT lookup of invoke_interface* to slow path
+  to keep handlers within 64 bytes.
+- SETUP_STACK_FOR_INVOKE and ExecuteNterpImpl (main.S): explicit sp vs
+  Thread::StackEndOffset comparison branching to art_quick_throw_stack_overflow.
+
+Export THREAD_STACK_END_OFFSET via cpp-define-generator/thread.def.
+---
+ runtime/interpreter/mterp/arm64ng/array.S  | 36 +++++++++++++++-------
+ runtime/interpreter/mterp/arm64ng/invoke.S | 29 +++++++++++------
+ runtime/interpreter/mterp/arm64ng/main.S   | 17 ++++++++++
+ tools/cpp-define-generator/thread.def      |  2 ++
+ 4 files changed, 64 insertions(+), 20 deletions(-)
+
+diff --git a/runtime/interpreter/mterp/arm64ng/array.S b/runtime/interpreter/mterp/arm64ng/array.S
+index 3c43b48..89a0634 100644
+--- a/runtime/interpreter/mterp/arm64ng/array.S
++++ b/runtime/interpreter/mterp/arm64ng/array.S
+@@ -10,41 +10,52 @@
+     FETCH_B w3, 1, 1                    // w3<- CC
+     GET_VREG w0, w9                     // w0<- vBB (array object)
+     GET_VREG w1, w3                     // w1<- vCC (requested index)
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++    cbz     w0, common_errNullObject
++#endif
+     // Note: if x0 is null, this will be handled by our SIGSEGV handler.
+     ldr     w3, [x0, #MIRROR_ARRAY_LENGTH_OFFSET]    // w3<- arrayObj->length
+     add     x0, x0, w1, uxtw #$shift    // w0<- arrayObj + index*width
+     cmp     w1, w3                      // compare unsigned index, length
+     bcs     common_errArrayIndex        // index >= length, bail
++%   iget_opcode = re.sub("op_aget", "op_iget", opcode)
+ %   if wide:
+       ldr     x0, [x0, #$data_offset]   // x0<- vBB[vCC]
+       FETCH_ADVANCE_INST 2              // advance rPC, load rINST
+       SET_VREG_WIDE x0, w2
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++      b .L${iget_opcode}_slow_path_dispatch  // Dispatch would not fit in 64B.
++#else
++      PREPARE_OPCODE_DISPATCH           // insert opcode to xIBASE
++      GOTO_OPCODE                       // jump to next instruction
++#endif
++%     pass
+ %   elif is_object:
+       $load   w0, [x0, #$data_offset]   // w0<- vBB[vCC]
+       UNPOISON_HEAP_REF w0
+       // Shorten the handler by using the code from `op_iget_object` slow path.
+-%     iget_opcode = re.sub("op_aget", "op_iget", opcode)
+       TEST_IF_MARKING \
+           .L${iget_opcode}_slow_path_mark_and_store_r0_to_vreg_r2_fetch_advance_2_dispatch
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++      b .L${iget_opcode}_slow_path_store_r0_to_vreg_r2_fetch_advance_2_dispatch
++#else
+       FETCH_ADVANCE_INST 2              // advance rPC, load rINST
+       SET_VREG_OBJECT w0, w2            // vAA<- w0
++#ifdef USE_HEAP_POISONING
++      b .L${iget_opcode}_slow_path_dispatch  // Dispatch would not fit in 64B.
++#else
++      PREPARE_OPCODE_DISPATCH           // insert opcode to xIBASE
++      GOTO_OPCODE                       // jump to next instruction
++#endif
++#endif
++%     pass
+ %   else:
+       $load   w0, [x0, #$data_offset]   // w0<- vBB[vCC]
+       FETCH_ADVANCE_INST 2              // advance rPC, load rINST
+       SET_VREG w0, w2                   // vAA<- w0
+-%   pass
+-#ifdef USE_HEAP_POISONING
+-%   if is_object:
+-      b .L${iget_opcode}_slow_path_dispatch  // Dispatch would not fit in 64B.
+-%   else:
+       PREPARE_OPCODE_DISPATCH           // insert opcode to xIBASE
+       GOTO_OPCODE                       // jump to next instruction
+ %   pass
+-#else
+-    PREPARE_OPCODE_DISPATCH             // insert opcode to xIBASE
+-    GOTO_OPCODE                         // jump to next instruction
+-#endif
+-%   pass
+ 
+ %def op_aget_boolean():
+ %  op_aget(load="ldrb", shift=0, data_offset="MIRROR_BOOLEAN_ARRAY_DATA_OFFSET")
+@@ -76,6 +87,9 @@
+     FETCH_B w3, 1, 1                    // w3<- CC
+     GET_VREG w0, w2                     // w0<- vBB (array object)
+     GET_VREG w1, w3                     // w1<- vCC (requested index)
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++    cbz     w0, common_errNullObject
++#endif
+     // Note: if x0 is null, this will be handled by our SIGSEGV handler.
+     ldr     w3, [x0, #MIRROR_ARRAY_LENGTH_OFFSET]     // w3<- arrayObj->length
+ %   if not is_object:
+diff --git a/runtime/interpreter/mterp/arm64ng/invoke.S b/runtime/interpreter/mterp/arm64ng/invoke.S
+index 3bcaa76..b9890b2 100644
+--- a/runtime/interpreter/mterp/arm64ng/invoke.S
++++ b/runtime/interpreter/mterp/arm64ng/invoke.S
+@@ -82,6 +82,9 @@
+    // Load the C-F arguments to wARGS (w8) and get the receiver to x1 (the 'this' pointer).
+    FETCH wARGS, 2
+ %  get_receiver("w1", "wARGS", range)
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++   cbz w1, common_errNullObject
++#endif
+    // Note: if w1 is null, this will be handled by our SIGSEGV handler.
+    ldr w2, [x1, #MIRROR_OBJECT_CLASS_OFFSET]
+    UNPOISON_HEAP_REF w2
+@@ -91,21 +94,21 @@
+    tst xHIDDEN_ARG, #0x3
+    b.ne .L${opcode}_slow_path_edge_cases
+    ldrh w3, [xHIDDEN_ARG, #ART_METHOD_IMT_INDEX_OFFSET]
++#if defined(USE_HEAP_POISONING) || defined(ART_USE_EXPLICIT_FAULT_CHECKS)
++   // Move IMT lookup to the slow path to keep the handler within the 64B limit.
++   b .L${opcode}_resume_with_imt_index
++#else
+ .L${opcode}_resume_with_imt_index:
+    ldr x2, [x2, #MIRROR_CLASS_IMT_PTR_OFFSET_64]
+ %  if range:
+      ldr x0, [x2, w3, uxtw #3]
+      b NterpCommonInvokeInstanceRange
+ %  else:
+-#ifdef USE_HEAP_POISONING
+-     // The unpoisoning above means we need to move the LDR to the
+-     // slow path to keep the handler size 64B.
+-     b .L${opcode}_slow_path_load_method_for_heap_poisoning
+-#else
+      ldr x0, [x2, w3, uxtw #3]
+      b NterpCommonInvokeInstance
++%  pass
+ #endif
+-%    pass
++%  pass
+ 
+ %def invoke_interface_slow_path(range):
+    mov x0, xSELF
+@@ -132,10 +135,15 @@
+ %  else:
+      b NterpCommonInvokeInstance
+ %  pass
+-#ifdef USE_HEAP_POISONING
+-.L${opcode}_slow_path_load_method_for_heap_poisoning:
++#if defined(USE_HEAP_POISONING) || defined(ART_USE_EXPLICIT_FAULT_CHECKS)
++.L${opcode}_resume_with_imt_index:
++   ldr x2, [x2, #MIRROR_CLASS_IMT_PTR_OFFSET_64]
+    ldr x0, [x2, w3, uxtw #3]
+-   b NterpCommonInvokeInstance
++%  if range:
++     b NterpCommonInvokeInstanceRange
++%  else:
++     b NterpCommonInvokeInstance
++%  pass
+ #endif
+ %  pass
+ 
+@@ -183,6 +191,9 @@
+    // Load the C-F arguments to wARGS (w8) and get the receiver to x1 (the 'this' pointer).
+    FETCH wARGS, 2
+ %  get_receiver("w1", "wARGS", range)
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++   cbz w1, common_errNullObject
++#endif
+    // Note: if w1 is null, this will be handled by our SIGSEGV handler.
+    ldr w0, [x1, #MIRROR_OBJECT_CLASS_OFFSET]
+    UNPOISON_HEAP_REF w0
+diff --git a/runtime/interpreter/mterp/arm64ng/main.S b/runtime/interpreter/mterp/arm64ng/main.S
+index 88a7f39..b3e7da0 100644
+--- a/runtime/interpreter/mterp/arm64ng/main.S
++++ b/runtime/interpreter/mterp/arm64ng/main.S
+@@ -535,8 +535,14 @@
+ .macro SETUP_STACK_FOR_INVOKE
+    // We do the same stack overflow check as the compiler. See CanMethodUseNterp
+    // in how we limit the maximum nterp frame size.
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++   ldr x16, [xSELF, #THREAD_STACK_END_OFFSET]
++   cmp sp, x16
++   b.lo .Lnterp_throw_stack_overflow
++#else
+    sub x16, sp, #STACK_OVERFLOW_RESERVED_BYTES
+    ldr wzr, [x16]
++#endif
+ 
+    // Spill all callee saves to have a consistent stack frame whether we
+    // are called by compiled code or nterp.
+@@ -1493,8 +1499,14 @@ EndExecuteNterpWithClinitImpl:
+ 
+   OAT_ENTRY ExecuteNterpImpl
+     .cfi_startproc
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++    ldr x16, [xSELF, #THREAD_STACK_END_OFFSET]
++    cmp sp, x16
++    b.lo .Lnterp_throw_stack_overflow
++#else
+     sub x16, sp, #STACK_OVERFLOW_RESERVED_BYTES
+     ldr wzr, [x16]
++#endif
+     /* Spill callee save regs */
+     SPILL_ALL_CALLEE_SAVES
+ 
+@@ -1638,6 +1650,11 @@ EndExecuteNterpWithClinitImpl:
+   // Enclose all code below in a symbol (which gets printed in backtraces).
+   NAME_START nterp_helper
+ 
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++.Lnterp_throw_stack_overflow:
++    b art_quick_throw_stack_overflow
++#endif
++
+ // Note: mterp also uses the common_* names below for helpers, but that's OK
+ // as the assembler compiled each interpreter separately.
+ common_errDivideByZero:
+diff --git a/tools/cpp-define-generator/thread.def b/tools/cpp-define-generator/thread.def
+index 1b72806..5c37054 100644
+--- a/tools/cpp-define-generator/thread.def
++++ b/tools/cpp-define-generator/thread.def
+@@ -56,6 +56,8 @@ ASM_DEFINE(THREAD_ROSALLOC_RUNS_OFFSET,
+            art::Thread::RosAllocRunsOffset<art::kRuntimePointerSize>().Int32Value())
+ ASM_DEFINE(THREAD_SELF_OFFSET,
+            art::Thread::SelfOffset<art::kRuntimePointerSize>().Int32Value())
++ASM_DEFINE(THREAD_STACK_END_OFFSET,
++           art::Thread::StackEndOffset<art::kRuntimePointerSize>().Int32Value())
+ ASM_DEFINE(THREAD_SUSPEND_OR_CHECKPOINT_REQUEST,
+            art::Thread::SuspendOrCheckpointRequestFlags())
+ ASM_DEFINE(THREAD_SUSPEND_REQUEST,
+-- 
+2.56.1
+

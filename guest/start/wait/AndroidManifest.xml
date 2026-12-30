@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later
+     What stands on the screen until the start page can come. Project maintainer: EreCore (Dean Schroeder) -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="nx2phone.wait" android:versionCode="1" android:versionName="1">
+  <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="36"/>
+  <!-- without this an app sees no other start page but its own, and this one would wait forever -->
+  <queries>
+    <intent>
+      <action android:name="android.intent.action.MAIN"/>
+      <category android:name="android.intent.category.HOME"/>
+    </intent>
+  </queries>
+  <application android:label="NX2Phone" android:directBootAware="true" android:allowBackup="false" android:hasCode="true"
+      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <activity android:name=".Wait" android:exported="true" android:excludeFromRecents="true" android:launchMode="singleTask"
+        android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|keyboard|keyboardHidden|navigation|locale|layoutDirection|fontScale">
+      <!-- before the settings' FallbackHome (-1000), after every real start page (0) -->
+      <intent-filter android:priority="-999">
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.HOME"/>
+        <category android:name="android.intent.category.DEFAULT"/>
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

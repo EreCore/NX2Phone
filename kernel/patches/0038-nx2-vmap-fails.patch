@@ -1,0 +1,34 @@
+nommu: vmap() and vm_map_ram() fail instead of ending the kernel
+
+Their callers can all go on without. FUSE had one of them, reached by listing a
+directory.
+
+diff --git a/mm/nommu.c b/mm/nommu.c
+index be977f0..33c2ff6 100644
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -305,9 +305,14 @@ void *vmalloc_32_user_noprof(unsigned long size)
+ }
+ EXPORT_SYMBOL(vmalloc_32_user_noprof);
+ 
++/*
++ * Pages cannot be put in a row here. Whoever wants that gets no memory, which
++ * every caller has to expect; it used to be the end of the kernel, and with it
++ * of all programs, because one of them had listed a directory.
++ */
+ void *vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t prot)
+ {
+-	BUG();
++	WARN_ONCE(1, "vmap() of %u pages without an MMU\n", count);
+ 	return NULL;
+ }
+ EXPORT_SYMBOL(vmap);
+@@ -320,7 +325,7 @@ EXPORT_SYMBOL(vunmap);
+ 
+ void *vm_map_ram(struct page **pages, unsigned int count, int node)
+ {
+-	BUG();
++	WARN_ONCE(1, "vm_map_ram() of %u pages without an MMU\n", count);
+ 	return NULL;
+ }
+ EXPORT_SYMBOL(vm_map_ram);

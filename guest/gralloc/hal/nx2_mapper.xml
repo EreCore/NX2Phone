@@ -1,0 +1,12 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- VINTF manifest fragment for mapper.nx2.so (AIMapper Version 5). -->
+<!-- Project maintainer: EreCore (Dean Schroeder) -->
+<manifest version="1.0" type="device">
+    <hal format="native">
+        <name>mapper</name>
+        <version>5.0</version>
+        <interface>
+            <instance>nx2</instance>
+        </interface>
+    </hal>
+</manifest>

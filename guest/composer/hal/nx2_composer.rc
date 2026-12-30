@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Init service definition for the NX2Phone AIDL composer3 HAL.
+# Project maintainer: EreCore (Dean Schroeder)
+service vendor.hwcomposer-nx2 /vendor/bin/hw/vendor.nx2.graphics.composer-service
+    interface aidl android.hardware.graphics.composer3.IComposer/default
+    class hal animation
+    user system
+    group graphics drmrpc
+    capabilities SYS_NICE
+    onrestart restart surfaceflinger
+    task_profiles ServiceCapacityLow

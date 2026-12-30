@@ -1,0 +1,1483 @@
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index ffb706a..6d379d8 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -196,3 +196,12 @@ config LKL_HOST_MEMMOVE
+ 	help
+ 	  Set to "y" if LKL should call the host memmove hook instead of
+ 	  performing memory moves manually.
++
++config NX2_GFX
++	bool "NX2Phone graphics buffer and display device"
++	depends on LKL && SYNC_FILE
++	select SW_SYNC
++	default y
++	help
++	  Character device /dev/nx2gfx bridging guest graphics buffers,
++	  sync_file fences, presentation and VSync to the NX2Phone host.
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 01ad6b6..06837b2 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -58,7 +58,9 @@ endif
+ LDFLAGS_vmlinux += -r
+ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+-	lkl_init lkl_cleanup lkl_guest_syscall lkl_task_clone_from lkl_task_exit
++	lkl_init lkl_cleanup lkl_guest_syscall lkl_task_clone_from lkl_task_exit \
++	nx2h_buf_alloc nx2h_buf_free nx2h_buf_access nx2h_buf_state \
++	nx2h_scr_info nx2h_scr_present nx2h_scr_vsync
+ 
+ ifeq ($(CONFIG_OUTPUT_FORMAT),elf32-i386)
+ LKL_ENTRY_POINTS += \
+diff --git a/arch/lkl/drivers/Makefile b/arch/lkl/drivers/Makefile
+index 5846031..4053498 100644
+--- a/arch/lkl/drivers/Makefile
++++ b/arch/lkl/drivers/Makefile
+@@ -4,3 +4,4 @@ obj-$(CONFIG_PCI) += pci.o
+ obj-$(CONFIG_LKL_PCI_KUNIT_TEST) += pci_test.o
+ obj-$(CONFIG_PCI_MSI) += pci-msi.o
+ obj-$(CONFIG_LKL_PCI_MSI_KUNIT_TEST) += pci-msi-test.o
++obj-$(CONFIG_NX2_GFX) += nx2gfx.o
+diff --git a/arch/lkl/drivers/nx2gfx.c b/arch/lkl/drivers/nx2gfx.c
+new file mode 100644
+index 0000000..ed0acf9
+--- /dev/null
++++ b/arch/lkl/drivers/nx2gfx.c
+@@ -0,0 +1,1236 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * /dev/nx2gfx - bridge between guest graphics buffers/display and the NX2Phone host.
++ * Project maintainer: EreCore (Dean Schroeder)
++ *
++ * LKL is a non-preemptive uniprocessor kernel, so blocking host calls
++ * (VSync waits, presentation, GPU/CPU buffer sync) must never execute while
++ * holding the LKL CPU lock. Like vblk and nx2drm, this driver offloads all
++ * host calls to dedicated host threads created via lkl_ops and completes them
++ * back into Linux through an LKL IRQ.
++ */
++#include <linux/anon_inodes.h>
++#include <linux/atomic.h>
++#include <linux/completion.h>
++#include <linux/dma-fence.h>
++#include <linux/errno.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/list.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/poll.h>
++#include <linux/reboot.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/sync_file.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++#include <asm/host_ops.h>
++#include <asm/irq.h>
++#include "nx2p_gfx.h"
++
++#define NX2GFX_CLIENT_QUEUE_CAP 16
++#define NX2GFX_VSYNC_PENDING_CAP 16
++#define NX2GFX_MAX_DIM 16384U
++#define NX2GFX_MAX_BLOB_SIZE (256U << 20)
++
++#define nx2gfx_err(cmd_name, fmt, ...) \
++	pr_err("nx2gfx: pid=%d cmd=%s: " fmt "\n", task_pid_nr(current), (cmd_name), ##__VA_ARGS__)
++
++/*
++ * Host-side hooks from host/include/nx2p_gfx_host.h.
++ * Defined weak here and exported in LKL_ENTRY_POINTS so binaries without a
++ * GPU host session (stage-1 tests, simulator disk tests) link cleanly and
++ * fail with -ENODEV, while gfx/buffers.c or test host stubs override them.
++ */
++int nx2h_buf_alloc(struct nx2p_gfx_buffer *b);
++void nx2h_buf_free(u64 id);
++int nx2h_buf_access(u64 id, int begin, u32 mode, u64 *address);
++u32 nx2h_buf_state(u64 id);
++int nx2h_scr_info(struct nx2p_gfx_display *d);
++int nx2h_scr_present(u64 id, u64 expected_ns, u64 *frame);
++int nx2h_scr_vsync(u64 *ns, u64 *count);
++
++int __weak nx2h_buf_alloc(struct nx2p_gfx_buffer *b)
++{
++	return -ENODEV;
++}
++
++void __weak nx2h_buf_free(u64 id)
++{
++}
++
++int __weak nx2h_buf_access(u64 id, int begin, u32 mode, u64 *address)
++{
++	return -ENODEV;
++}
++
++u32 __weak nx2h_buf_state(u64 id)
++{
++	return 0;
++}
++
++int __weak nx2h_scr_info(struct nx2p_gfx_display *d)
++{
++	return -ENODEV;
++}
++
++int __weak nx2h_scr_present(u64 id, u64 expected_ns, u64 *frame)
++{
++	return -ENODEV;
++}
++
++int __weak nx2h_scr_vsync(u64 *ns, u64 *count)
++{
++	return -ENODEV;
++}
++
++enum nx2gfx_op_kind {
++	NX2GFX_OP_ALLOC = 1,
++	NX2GFX_OP_FREE,
++	NX2GFX_OP_ACCESS,
++	NX2GFX_OP_STATE,
++	NX2GFX_OP_DISPLAY,
++	NX2GFX_OP_PRESENT,
++};
++
++struct nx2gfx_host_req {
++	struct nx2gfx_host_req *next;
++	enum nx2gfx_op_kind op;
++	struct completion done;
++	int rc;
++	union {
++		struct nx2p_gfx_buffer buf;
++		u64 id;
++		struct {
++			u64 id;
++			int begin;
++			u32 mode;
++			u64 addr;
++		} acc;
++		u32 state;
++		struct nx2p_gfx_display disp;
++		struct {
++			u64 id;
++			u64 expected_ns;
++			u64 frame;
++		} pres;
++	} u;
++};
++
++struct nx2gfx_buf {
++	u64 id;
++	struct nx2p_gfx_buffer meta;
++	atomic_t freed;
++};
++
++struct nx2gfx_client {
++	struct list_head node;
++	spinlock_t lock;
++	wait_queue_head_t wq;
++	bool vsync_on;
++	struct nx2p_gfx_event queue[NX2GFX_CLIENT_QUEUE_CAP];
++	u32 qhead;
++	u32 qtail;
++	u32 qcount;
++	u64 dropped;
++};
++
++struct nx2gfx_dev {
++	struct miscdevice misc;
++	struct notifier_block reboot_nb;
++	int irq;
++
++	struct mutex init_lock;
++
++	/* Host worker queue for potentially blocking buffer/display ops. */
++	struct lkl_mutex *op_lock;
++	struct lkl_sem *op_sem;
++	struct nx2gfx_host_req *op_head;
++	struct nx2gfx_host_req *op_tail;
++	lkl_thread_t host_thread;
++	bool host_thread_up;
++	bool stopping;
++
++	/* Completed host ops waiting to be completed in the LKL IRQ handler. */
++	struct lkl_mutex *done_lock;
++	struct nx2gfx_host_req *done_head;
++	struct nx2gfx_host_req *done_tail;
++
++	/* VSync host worker state (shared with LKL IRQ handler). */
++	struct lkl_mutex *vsync_lock;
++	struct lkl_sem *vsync_sem;
++	lkl_thread_t vsync_thread;
++	bool vsync_thread_up;
++	bool vsync_stopping;
++	bool vsync_parked;
++	int vsync_want;
++	struct nx2p_gfx_event vsync_pending[NX2GFX_VSYNC_PENDING_CAP];
++	u32 vsync_qhead;
++	u32 vsync_qtail;
++	u32 vsync_qcount;
++
++	/* Linux-side subscriber list for /dev/nx2gfx open descriptors. */
++	spinlock_t clients_lock;
++	struct list_head clients;
++};
++
++static struct nx2gfx_dev g_nx2gfx;
++
++/* Without an MMU/extable in LKL, dereferencing NULL or low addresses in
++ * copy_from_user/copy_to_user kills the runtime instead of returning -EFAULT. */
++static bool nx2gfx_user_ptr_ok(unsigned long addr)
++{
++	return addr >= PAGE_SIZE;
++}
++
++static bool nx2gfx_format_valid(u32 fmt)
++{
++	switch (fmt) {
++	case NX2P_FMT_RGBA_8888:
++	case NX2P_FMT_RGBX_8888:
++	case NX2P_FMT_RGB_565:
++	case NX2P_FMT_BGRA_8888:
++	case NX2P_FMT_RGBA_FP16:
++	case NX2P_FMT_BLOB:
++	case NX2P_FMT_IMPLEMENTATION:
++	case NX2P_FMT_YCBCR_420_888:
++	case NX2P_FMT_RGBA_1010102:
++	case NX2P_FMT_R_8:
++	case NX2P_FMT_YV12:
++		return true;
++	default:
++		return false;
++	}
++}
++
++/* ---- Host worker thread (runs outside LKL CPU) ---- */
++
++static void nx2gfx_exec_host_req(struct nx2gfx_host_req *req)
++{
++	switch (req->op) {
++	case NX2GFX_OP_ALLOC:
++		req->rc = nx2h_buf_alloc(&req->u.buf);
++		if (req->rc == 0 && req->u.buf.state == 0 && req->u.buf.id != 0)
++			req->u.buf.state = nx2h_buf_state(req->u.buf.id);
++		break;
++	case NX2GFX_OP_FREE:
++		nx2h_buf_free(req->u.id);
++		req->rc = 0;
++		break;
++	case NX2GFX_OP_ACCESS:
++		req->rc = nx2h_buf_access(req->u.acc.id, req->u.acc.begin,
++					  req->u.acc.mode, &req->u.acc.addr);
++		break;
++	case NX2GFX_OP_STATE:
++		req->u.state = nx2h_buf_state(req->u.id);
++		req->rc = 0;
++		break;
++	case NX2GFX_OP_DISPLAY:
++		req->rc = nx2h_scr_info(&req->u.disp);
++		break;
++	case NX2GFX_OP_PRESENT:
++		req->rc = nx2h_scr_present(req->u.pres.id, req->u.pres.expected_ns,
++					   &req->u.pres.frame);
++		break;
++	default:
++		req->rc = -EINVAL;
++		break;
++	}
++}
++
++static void nx2gfx_host_worker(void *arg)
++{
++	struct nx2gfx_dev *dev = arg;
++
++	for (;;) {
++		struct nx2gfx_host_req *req;
++		bool stopping;
++
++		lkl_ops->sem_down(dev->op_sem);
++
++		lkl_ops->mutex_lock(dev->op_lock);
++		req = dev->op_head;
++		if (req) {
++			dev->op_head = req->next;
++			if (!dev->op_head)
++				dev->op_tail = NULL;
++			req->next = NULL;
++		}
++		stopping = dev->stopping;
++		lkl_ops->mutex_unlock(dev->op_lock);
++
++		if (!req) {
++			if (stopping)
++				break;
++			continue;
++		}
++
++		nx2gfx_exec_host_req(req);
++
++		lkl_ops->mutex_lock(dev->done_lock);
++		req->next = NULL;
++		if (dev->done_tail)
++			dev->done_tail->next = req;
++		else
++			dev->done_head = req;
++		dev->done_tail = req;
++		lkl_ops->mutex_unlock(dev->done_lock);
++
++		lkl_trigger_irq(dev->irq);
++	}
++}
++
++static int nx2gfx_ensure_host_worker(struct nx2gfx_dev *dev)
++{
++	int rc = 0;
++
++	mutex_lock(&dev->init_lock);
++	if (dev->stopping) {
++		rc = -ENODEV;
++	} else if (!dev->host_thread_up) {
++		dev->host_thread = lkl_ops->thread_create(nx2gfx_host_worker, dev);
++		if (!dev->host_thread)
++			rc = -ENOMEM;
++		else
++			dev->host_thread_up = true;
++	}
++	mutex_unlock(&dev->init_lock);
++	return rc;
++}
++
++static int nx2gfx_submit_host_req(struct nx2gfx_dev *dev, struct nx2gfx_host_req *req)
++{
++	bool direct = false;
++
++	init_completion(&req->done);
++	req->next = NULL;
++	req->rc = 0;
++
++	lkl_ops->mutex_lock(dev->op_lock);
++	if (dev->stopping || !dev->host_thread_up) {
++		direct = true;
++	} else {
++		if (dev->op_tail)
++			dev->op_tail->next = req;
++		else
++			dev->op_head = req;
++		dev->op_tail = req;
++	}
++	lkl_ops->mutex_unlock(dev->op_lock);
++
++	if (direct) {
++		if (req->op == NX2GFX_OP_FREE) {
++			nx2h_buf_free(req->u.id);
++			return 0;
++		}
++		return -ENODEV;
++	}
++
++	lkl_ops->sem_up(dev->op_sem);
++	wait_for_completion(&req->done);
++	return req->rc;
++}
++
++/* ---- VSync host thread (runs outside LKL CPU, parks when nobody subscribes) ---- */
++
++static void nx2gfx_vsync_worker(void *arg)
++{
++	struct nx2gfx_dev *dev = arg;
++
++	for (;;) {
++		u64 ns = 0, count = 0;
++		int rc;
++
++		lkl_ops->mutex_lock(dev->vsync_lock);
++		while (!dev->vsync_stopping && dev->vsync_want <= 0) {
++			dev->vsync_parked = true;
++			lkl_ops->mutex_unlock(dev->vsync_lock);
++			lkl_ops->sem_down(dev->vsync_sem);
++			lkl_ops->mutex_lock(dev->vsync_lock);
++		}
++		dev->vsync_parked = false;
++		if (dev->vsync_stopping) {
++			lkl_ops->mutex_unlock(dev->vsync_lock);
++			break;
++		}
++		lkl_ops->mutex_unlock(dev->vsync_lock);
++
++		rc = nx2h_scr_vsync(&ns, &count);
++		if (rc < 0) {
++			/* Stop polling until a client explicitly re-arms VSync to avoid a hot loop. */
++			lkl_ops->mutex_lock(dev->vsync_lock);
++			if (dev->vsync_stopping) {
++				lkl_ops->mutex_unlock(dev->vsync_lock);
++				break;
++			}
++			dev->vsync_want = 0;
++			lkl_ops->mutex_unlock(dev->vsync_lock);
++			continue;
++		}
++
++		lkl_ops->mutex_lock(dev->vsync_lock);
++		if (dev->vsync_want > 0 && !dev->vsync_stopping) {
++			struct nx2p_gfx_event ev = {
++				.type = NX2P_EV_VSYNC,
++				.value = 0,
++				.ns = ns,
++				.count = count,
++			};
++
++			if (dev->vsync_qcount == NX2GFX_VSYNC_PENDING_CAP) {
++				dev->vsync_qtail = (dev->vsync_qtail + 1) % NX2GFX_VSYNC_PENDING_CAP;
++				dev->vsync_qcount--;
++			}
++			dev->vsync_pending[dev->vsync_qhead] = ev;
++			dev->vsync_qhead = (dev->vsync_qhead + 1) % NX2GFX_VSYNC_PENDING_CAP;
++			dev->vsync_qcount++;
++		}
++		lkl_ops->mutex_unlock(dev->vsync_lock);
++
++		lkl_trigger_irq(dev->irq);
++	}
++}
++
++static int nx2gfx_ensure_vsync_worker(struct nx2gfx_dev *dev)
++{
++	int rc = 0;
++
++	mutex_lock(&dev->init_lock);
++	if (dev->stopping) {
++		rc = -ENODEV;
++	} else if (!dev->vsync_thread_up) {
++		dev->vsync_thread = lkl_ops->thread_create(nx2gfx_vsync_worker, dev);
++		if (!dev->vsync_thread)
++			rc = -ENOMEM;
++		else
++			dev->vsync_thread_up = true;
++	}
++	mutex_unlock(&dev->init_lock);
++	return rc;
++}
++
++static void nx2gfx_vsync_adjust_want(struct nx2gfx_dev *dev, int delta)
++{
++	bool wake = false;
++
++	lkl_ops->mutex_lock(dev->vsync_lock);
++	dev->vsync_want += delta;
++	if (dev->vsync_want < 0)
++		dev->vsync_want = 0;
++	if (dev->vsync_want > 0 && dev->vsync_parked) {
++		dev->vsync_parked = false;
++		wake = true;
++	}
++	lkl_ops->mutex_unlock(dev->vsync_lock);
++
++	if (wake)
++		lkl_ops->sem_up(dev->vsync_sem);
++}
++
++/* ---- LKL IRQ handler: delivers host-op completions and VSync events ---- */
++
++static void nx2gfx_deliver_event(struct nx2gfx_dev *dev, const struct nx2p_gfx_event *ev)
++{
++	struct nx2gfx_client *client;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->clients_lock, flags);
++	list_for_each_entry(client, &dev->clients, node) {
++		unsigned long cflags;
++
++		spin_lock_irqsave(&client->lock, cflags);
++		if (client->vsync_on) {
++			if (client->qcount == NX2GFX_CLIENT_QUEUE_CAP) {
++				client->qtail = (client->qtail + 1) % NX2GFX_CLIENT_QUEUE_CAP;
++				client->qcount--;
++				client->dropped++;
++			}
++			client->queue[client->qhead] = *ev;
++			client->qhead = (client->qhead + 1) % NX2GFX_CLIENT_QUEUE_CAP;
++			client->qcount++;
++			wake_up_interruptible(&client->wq);
++		}
++		spin_unlock_irqrestore(&client->lock, cflags);
++	}
++	spin_unlock_irqrestore(&dev->clients_lock, flags);
++}
++
++static irqreturn_t nx2gfx_irq_handler(int irq, void *data)
++{
++	struct nx2gfx_dev *dev = data;
++	struct nx2gfx_host_req *done_list;
++	struct nx2p_gfx_event batch[NX2GFX_VSYNC_PENDING_CAP];
++	u32 n_ev = 0, i;
++
++	lkl_ops->mutex_lock(dev->done_lock);
++	done_list = dev->done_head;
++	dev->done_head = NULL;
++	dev->done_tail = NULL;
++	lkl_ops->mutex_unlock(dev->done_lock);
++
++	while (done_list) {
++		struct nx2gfx_host_req *next = done_list->next;
++
++		done_list->next = NULL;
++		complete(&done_list->done);
++		done_list = next;
++	}
++
++	lkl_ops->mutex_lock(dev->vsync_lock);
++	while (dev->vsync_qcount > 0 && n_ev < NX2GFX_VSYNC_PENDING_CAP) {
++		batch[n_ev++] = dev->vsync_pending[dev->vsync_qtail];
++		dev->vsync_qtail = (dev->vsync_qtail + 1) % NX2GFX_VSYNC_PENDING_CAP;
++		dev->vsync_qcount--;
++	}
++	lkl_ops->mutex_unlock(dev->vsync_lock);
++
++	for (i = 0; i < n_ev; i++)
++		nx2gfx_deliver_event(dev, &batch[i]);
++
++	return IRQ_HANDLED;
++}
++
++/* ---- sync_file fence waiting (non-blocking for all other processes) ---- */
++
++static int nx2gfx_wait_fence(s32 fence_fd, const char *cmd_name)
++{
++	struct file *f;
++	struct dma_fence *fence;
++	signed long wret;
++
++	if (fence_fd == -1)
++		return 0;
++	if (fence_fd < -1) {
++		nx2gfx_err(cmd_name, "invalid acquire_fence=%d (-EINVAL)", fence_fd);
++		return -EINVAL;
++	}
++
++	/* Distinguish a bad/closed descriptor (-EBADF) from a non-sync_file fd (-EINVAL). */
++	f = fget(fence_fd);
++	if (!f) {
++		nx2gfx_err(cmd_name, "acquire_fence=%d is not an open fd (-EBADF)", fence_fd);
++		return -EBADF;
++	}
++	fput(f);
++
++	fence = sync_file_get_fence(fence_fd);
++	if (!fence) {
++		nx2gfx_err(cmd_name, "acquire_fence=%d is not a sync_file (-EINVAL)", fence_fd);
++		return -EINVAL;
++	}
++
++	/* Sleeps in Linux via schedule_timeout() with no driver locks held, so the
++	 * LKL CPU is yielded to all other processes while waiting. */
++	wret = dma_fence_wait_timeout(fence, true, MAX_SCHEDULE_TIMEOUT);
++	dma_fence_put(fence);
++	if (wret < 0) {
++		nx2gfx_err(cmd_name, "acquire_fence=%d wait interrupted (%ld)", fence_fd, wret);
++		return (int)wret;
++	}
++	return 0;
++}
++
++/* ---- Buffer file operations ---- */
++
++static int nx2gfx_buf_release(struct inode *inode, struct file *file)
++{
++	struct nx2gfx_buf *buf = file->private_data;
++
++	if (buf) {
++		if (atomic_xchg(&buf->freed, 1) == 0) {
++			struct nx2gfx_host_req req = {
++				.op = NX2GFX_OP_FREE,
++				.u.id = buf->id,
++			};
++
++			nx2gfx_submit_host_req(&g_nx2gfx, &req);
++		}
++		kfree(buf);
++	}
++	return 0;
++}
++
++static long nx2gfx_buf_ioctl_info(struct nx2gfx_buf *buf, unsigned long arg)
++{
++	struct nx2gfx_host_req req = {
++		.op = NX2GFX_OP_STATE,
++		.u.id = buf->id,
++	};
++	struct nx2p_gfx_buffer out = buf->meta;
++	int rc;
++
++	if (!nx2gfx_user_ptr_ok(arg)) {
++		nx2gfx_err("BUF_INFO", "bad user pointer %#lx (-EFAULT)", arg);
++		return -EFAULT;
++	}
++
++	rc = nx2gfx_submit_host_req(&g_nx2gfx, &req);
++	if (rc < 0) {
++		nx2gfx_err("BUF_INFO", "host state failed for id=%llu (%d)",
++			   (unsigned long long)buf->id, rc);
++		return rc;
++	}
++
++	out.fd = -1;
++	out.state = req.u.state;
++	if (copy_to_user((void __user *)arg, &out, sizeof(out))) {
++		nx2gfx_err("BUF_INFO", "copy_to_user failed (-EFAULT)");
++		return -EFAULT;
++	}
++	return 0;
++}
++
++static long nx2gfx_buf_ioctl_access(struct nx2gfx_buf *buf, unsigned long arg)
++{
++	struct nx2p_gfx_access acc;
++	struct nx2gfx_host_req req;
++	int rc;
++
++	if (!nx2gfx_user_ptr_ok(arg)) {
++		nx2gfx_err("BUF_ACCESS", "bad user pointer %#lx (-EFAULT)", arg);
++		return -EFAULT;
++	}
++	if (copy_from_user(&acc, (void __user *)arg, sizeof(acc))) {
++		nx2gfx_err("BUF_ACCESS", "copy_from_user failed (-EFAULT)");
++		return -EFAULT;
++	}
++	if (acc.begin > 1) {
++		nx2gfx_err("BUF_ACCESS", "invalid begin=%u (-EINVAL)", acc.begin);
++		return -EINVAL;
++	}
++	if (acc.mode == 0 || (acc.mode & ~(NX2P_ACCESS_READ | NX2P_ACCESS_WRITE)) != 0) {
++		nx2gfx_err("BUF_ACCESS", "invalid mode=%#x (-EINVAL)", acc.mode);
++		return -EINVAL;
++	}
++
++	if (acc.begin == 1) {
++		rc = nx2gfx_wait_fence(acc.acquire_fence, "BUF_ACCESS");
++		if (rc < 0)
++			return rc;
++	}
++
++	memset(&req, 0, sizeof(req));
++	req.op = NX2GFX_OP_ACCESS;
++	req.u.acc.id = buf->id;
++	req.u.acc.begin = (int)acc.begin;
++	req.u.acc.mode = acc.mode;
++
++	rc = nx2gfx_submit_host_req(&g_nx2gfx, &req);
++	if (rc < 0) {
++		nx2gfx_err("BUF_ACCESS", "host access failed for id=%llu begin=%u mode=%#x (%d)",
++			   (unsigned long long)buf->id, acc.begin, acc.mode, rc);
++		return rc;
++	}
++
++	if (acc.begin == 1)
++		acc.address = req.u.acc.addr;
++	acc.release_fence = -1;
++
++	if (copy_to_user((void __user *)arg, &acc, sizeof(acc))) {
++		nx2gfx_err("BUF_ACCESS", "copy_to_user failed (-EFAULT)");
++		return -EFAULT;
++	}
++	return 0;
++}
++
++static long nx2gfx_buf_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct nx2gfx_buf *buf = file->private_data;
++
++	if (!buf) {
++		nx2gfx_err("BUF_IOCTL", "missing buffer state (-EBADF)");
++		return -EBADF;
++	}
++
++	switch (cmd) {
++	case NX2P_BUF_INFO:
++		return nx2gfx_buf_ioctl_info(buf, arg);
++	case NX2P_BUF_ACCESS:
++		return nx2gfx_buf_ioctl_access(buf, arg);
++	default:
++		nx2gfx_err("BUF_IOCTL", "unknown ioctl %#x on buffer fd (-ENOTTY)", cmd);
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations nx2gfx_buf_fops = {
++	.owner = THIS_MODULE,
++	.release = nx2gfx_buf_release,
++	.unlocked_ioctl = nx2gfx_buf_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++};
++
++/* ---- /dev/nx2gfx character device operations ---- */
++
++static int nx2gfx_open(struct inode *inode, struct file *file)
++{
++	struct nx2gfx_client *client;
++	unsigned long flags;
++	int rc;
++
++	rc = nx2gfx_ensure_host_worker(&g_nx2gfx);
++	if (rc < 0) {
++		nx2gfx_err("OPEN", "failed to start host worker (%d)", rc);
++		return rc;
++	}
++
++	client = kzalloc(sizeof(*client), GFP_KERNEL);
++	if (!client) {
++		nx2gfx_err("OPEN", "out of memory (-ENOMEM)");
++		return -ENOMEM;
++	}
++
++	spin_lock_init(&client->lock);
++	init_waitqueue_head(&client->wq);
++	INIT_LIST_HEAD(&client->node);
++
++	spin_lock_irqsave(&g_nx2gfx.clients_lock, flags);
++	list_add_tail(&client->node, &g_nx2gfx.clients);
++	spin_unlock_irqrestore(&g_nx2gfx.clients_lock, flags);
++
++	file->private_data = client;
++	return 0;
++}
++
++static int nx2gfx_release(struct inode *inode, struct file *file)
++{
++	struct nx2gfx_client *client = file->private_data;
++	unsigned long flags, cflags;
++	bool was_on;
++
++	if (!client)
++		return 0;
++
++	spin_lock_irqsave(&g_nx2gfx.clients_lock, flags);
++	spin_lock_irqsave(&client->lock, cflags);
++	was_on = client->vsync_on;
++	client->vsync_on = false;
++	spin_unlock_irqrestore(&client->lock, cflags);
++	list_del(&client->node);
++	spin_unlock_irqrestore(&g_nx2gfx.clients_lock, flags);
++
++	if (was_on)
++		nx2gfx_vsync_adjust_want(&g_nx2gfx, -1);
++
++	kfree(client);
++	return 0;
++}
++
++static bool nx2gfx_client_has_events(struct nx2gfx_client *client)
++{
++	unsigned long flags;
++	bool has;
++
++	spin_lock_irqsave(&client->lock, flags);
++	has = client->qcount > 0;
++	spin_unlock_irqrestore(&client->lock, flags);
++	return has;
++}
++
++static __poll_t nx2gfx_poll(struct file *file, poll_table *wait)
++{
++	struct nx2gfx_client *client = file->private_data;
++
++	poll_wait(file, &client->wq, wait);
++	return nx2gfx_client_has_events(client) ? (EPOLLIN | EPOLLRDNORM) : 0;
++}
++
++static ssize_t nx2gfx_read(struct file *file, char __user *ubuf, size_t count, loff_t *ppos)
++{
++	struct nx2gfx_client *client = file->private_data;
++	struct nx2p_gfx_event local[NX2GFX_CLIENT_QUEUE_CAP];
++	unsigned long flags;
++	size_t max_ev;
++	u32 n = 0;
++
++	if (!nx2gfx_user_ptr_ok((unsigned long)ubuf)) {
++		nx2gfx_err("READ", "bad user pointer %p (-EFAULT)", ubuf);
++		return -EFAULT;
++	}
++	if (count < sizeof(struct nx2p_gfx_event)) {
++		nx2gfx_err("READ", "short buffer %zu < %zu (-EINVAL)", count, sizeof(struct nx2p_gfx_event));
++		return -EINVAL;
++	}
++
++	max_ev = count / sizeof(struct nx2p_gfx_event);
++	if (max_ev > NX2GFX_CLIENT_QUEUE_CAP)
++		max_ev = NX2GFX_CLIENT_QUEUE_CAP;
++
++	for (;;) {
++		spin_lock_irqsave(&client->lock, flags);
++		while (client->qcount > 0 && n < max_ev) {
++			local[n++] = client->queue[client->qtail];
++			client->qtail = (client->qtail + 1) % NX2GFX_CLIENT_QUEUE_CAP;
++			client->qcount--;
++		}
++		spin_unlock_irqrestore(&client->lock, flags);
++
++		if (n > 0)
++			break;
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		if (wait_event_interruptible(client->wq, nx2gfx_client_has_events(client)))
++			return -ERESTARTSYS;
++	}
++
++	if (copy_to_user(ubuf, local, n * sizeof(struct nx2p_gfx_event))) {
++		nx2gfx_err("READ", "copy_to_user failed (-EFAULT)");
++		return -EFAULT;
++	}
++	return (ssize_t)(n * sizeof(struct nx2p_gfx_event));
++}
++
++static long nx2gfx_ioctl_version(unsigned long arg)
++{
++	u32 ver = NX2P_GFX_ABI;
++
++	if (!nx2gfx_user_ptr_ok(arg)) {
++		nx2gfx_err("VERSION", "bad user pointer %#lx (-EFAULT)", arg);
++		return -EFAULT;
++	}
++	if (copy_to_user((void __user *)arg, &ver, sizeof(ver))) {
++		nx2gfx_err("VERSION", "copy_to_user failed (-EFAULT)");
++		return -EFAULT;
++	}
++	return 0;
++}
++
++static long nx2gfx_ioctl_alloc(unsigned long arg)
++{
++	struct nx2p_gfx_buffer in;
++	struct nx2gfx_host_req req;
++	struct nx2gfx_buf *buf;
++	struct file *file;
++	int fd, rc;
++
++	if (!nx2gfx_user_ptr_ok(arg)) {
++		nx2gfx_err("ALLOC", "bad user pointer %#lx (-EFAULT)", arg);
++		return -EFAULT;
++	}
++	if (copy_from_user(&in, (void __user *)arg, sizeof(in))) {
++		nx2gfx_err("ALLOC", "copy_from_user failed (-EFAULT)");
++		return -EFAULT;
++	}
++	if (!nx2gfx_format_valid(in.format)) {
++		nx2gfx_err("ALLOC", "unsupported format=%#x (-EINVAL)", in.format);
++		return -EINVAL;
++	}
++	if (in.layers != 1) {
++		nx2gfx_err("ALLOC", "unsupported layers=%u (-EINVAL)", in.layers);
++		return -EINVAL;
++	}
++	if (in.format == NX2P_FMT_BLOB) {
++		if (in.width == 0 || in.width > NX2GFX_MAX_BLOB_SIZE || in.height != 1) {
++			nx2gfx_err("ALLOC", "invalid BLOB size %ux%u (-EINVAL)", in.width, in.height);
++			return -EINVAL;
++		}
++	} else {
++		if (in.width == 0 || in.height == 0 ||
++		    in.width > NX2GFX_MAX_DIM || in.height > NX2GFX_MAX_DIM) {
++			nx2gfx_err("ALLOC", "invalid dimensions %ux%u (-EINVAL)", in.width, in.height);
++			return -EINVAL;
++		}
++		if (in.format == NX2P_FMT_YV12 && ((in.width & 1U) || (in.height & 1U))) {
++			nx2gfx_err("ALLOC", "YV12 requires even dimensions %ux%u (-EINVAL)",
++				   in.width, in.height);
++			return -EINVAL;
++		}
++	}
++	if (in.format == NX2P_FMT_IMPLEMENTATION)
++		in.format = NX2P_FMT_RGBA_8888;
++	in.name[sizeof(in.name) - 1] = '\0';
++
++	/* Clear output fields so stale caller bytes never leak into host/user results. */
++	in.fd = -1;
++	in.stride = 0;
++	in.size = 0;
++	in.id = 0;
++	memset(in.plane_offset, 0, sizeof(in.plane_offset));
++	memset(in.plane_stride, 0, sizeof(in.plane_stride));
++	in.state = 0;
++	memset(in.reserved, 0, sizeof(in.reserved));
++
++	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
++	if (!buf) {
++		nx2gfx_err("ALLOC", "out of memory (-ENOMEM)");
++		return -ENOMEM;
++	}
++
++	fd = get_unused_fd_flags(O_CLOEXEC);
++	if (fd < 0) {
++		nx2gfx_err("ALLOC", "no free file descriptor (%d)", fd);
++		kfree(buf);
++		return fd;
++	}
++
++	memset(&req, 0, sizeof(req));
++	req.op = NX2GFX_OP_ALLOC;
++	req.u.buf = in;
++
++	rc = nx2gfx_submit_host_req(&g_nx2gfx, &req);
++	if (rc < 0) {
++		nx2gfx_err("ALLOC", "host alloc failed %ux%u fmt=%#x (%d)",
++			   in.width, in.height, in.format, rc);
++		put_unused_fd(fd);
++		kfree(buf);
++		return rc;
++	}
++
++	if (req.u.buf.id == 0 || req.u.buf.size == 0) {
++		nx2gfx_err("ALLOC", "host returned invalid id=%llu size=%llu (-EIO)",
++			   (unsigned long long)req.u.buf.id, (unsigned long long)req.u.buf.size);
++		if (req.u.buf.id != 0) {
++			struct nx2gfx_host_req free_req = {
++				.op = NX2GFX_OP_FREE,
++				.u.id = req.u.buf.id,
++			};
++			nx2gfx_submit_host_req(&g_nx2gfx, &free_req);
++		}
++		put_unused_fd(fd);
++		kfree(buf);
++		return -EIO;
++	}
++
++	buf->id = req.u.buf.id;
++	buf->meta = req.u.buf;
++	buf->meta.fd = -1;
++	atomic_set(&buf->freed, 0);
++
++	file = anon_inode_getfile("[nx2gfx-buf]", &nx2gfx_buf_fops, buf, O_RDWR | O_CLOEXEC);
++	if (IS_ERR(file)) {
++		rc = PTR_ERR(file);
++		nx2gfx_err("ALLOC", "anon_inode_getfile failed (%d)", rc);
++		if (atomic_xchg(&buf->freed, 1) == 0) {
++			struct nx2gfx_host_req free_req = {
++				.op = NX2GFX_OP_FREE,
++				.u.id = buf->id,
++			};
++			nx2gfx_submit_host_req(&g_nx2gfx, &free_req);
++		}
++		put_unused_fd(fd);
++		kfree(buf);
++		return rc;
++	}
++
++	req.u.buf.fd = fd;
++	if (copy_to_user((void __user *)arg, &req.u.buf, sizeof(req.u.buf))) {
++		nx2gfx_err("ALLOC", "copy_to_user failed (-EFAULT)");
++		put_unused_fd(fd);
++		/* fput triggers nx2gfx_buf_release(), freeing host buffer and buf exactly once. */
++		fput(file);
++		return -EFAULT;
++	}
++
++	fd_install(fd, file);
++	return 0;
++}
++
++static long nx2gfx_ioctl_display(unsigned long arg)
++{
++	struct nx2gfx_host_req req;
++	int rc;
++
++	if (!nx2gfx_user_ptr_ok(arg)) {
++		nx2gfx_err("DISPLAY", "bad user pointer %#lx (-EFAULT)", arg);
++		return -EFAULT;
++	}
++
++	memset(&req, 0, sizeof(req));
++	req.op = NX2GFX_OP_DISPLAY;
++
++	rc = nx2gfx_submit_host_req(&g_nx2gfx, &req);
++	if (rc < 0) {
++		nx2gfx_err("DISPLAY", "host scr_info failed (%d)", rc);
++		return rc;
++	}
++
++	if (copy_to_user((void __user *)arg, &req.u.disp, sizeof(req.u.disp))) {
++		nx2gfx_err("DISPLAY", "copy_to_user failed (-EFAULT)");
++		return -EFAULT;
++	}
++	return 0;
++}
++
++static long nx2gfx_ioctl_present(unsigned long arg)
++{
++	struct nx2p_gfx_present pres;
++	struct nx2gfx_host_req req;
++	struct file *buf_file;
++	struct nx2gfx_buf *buf;
++	int rc;
++
++	if (!nx2gfx_user_ptr_ok(arg)) {
++		nx2gfx_err("PRESENT", "bad user pointer %#lx (-EFAULT)", arg);
++		return -EFAULT;
++	}
++	if (copy_from_user(&pres, (void __user *)arg, sizeof(pres))) {
++		nx2gfx_err("PRESENT", "copy_from_user failed (-EFAULT)");
++		return -EFAULT;
++	}
++	if (pres.buffer < 0) {
++		nx2gfx_err("PRESENT", "invalid buffer fd=%d (-EBADF)", pres.buffer);
++		return -EBADF;
++	}
++
++	buf_file = fget(pres.buffer);
++	if (!buf_file) {
++		nx2gfx_err("PRESENT", "buffer fd=%d is not open (-EBADF)", pres.buffer);
++		return -EBADF;
++	}
++	if (buf_file->f_op != &nx2gfx_buf_fops) {
++		nx2gfx_err("PRESENT", "fd=%d is not a buffer (-EBADF)", pres.buffer);
++		fput(buf_file);
++		return -EBADF;
++	}
++	buf = buf_file->private_data;
++
++	if (buf->meta.format != NX2P_FMT_RGBA_8888 && buf->meta.format != NX2P_FMT_RGBX_8888) {
++		nx2gfx_err("PRESENT", "unsupported present format=%#x (-EINVAL)", buf->meta.format);
++		fput(buf_file);
++		return -EINVAL;
++	}
++
++	memset(&req, 0, sizeof(req));
++	req.op = NX2GFX_OP_DISPLAY;
++	rc = nx2gfx_submit_host_req(&g_nx2gfx, &req);
++	if (rc < 0) {
++		nx2gfx_err("PRESENT", "host scr_info failed (%d)", rc);
++		fput(buf_file);
++		return rc;
++	}
++	if (buf->meta.width != req.u.disp.width || buf->meta.height != req.u.disp.height) {
++		nx2gfx_err("PRESENT", "buffer %ux%u != display %ux%u (-EINVAL)",
++			   buf->meta.width, buf->meta.height,
++			   req.u.disp.width, req.u.disp.height);
++		fput(buf_file);
++		return -EINVAL;
++	}
++
++	rc = nx2gfx_wait_fence(pres.acquire_fence, "PRESENT");
++	if (rc < 0) {
++		fput(buf_file);
++		return rc;
++	}
++
++	memset(&req, 0, sizeof(req));
++	req.op = NX2GFX_OP_PRESENT;
++	req.u.pres.id = buf->id;
++	req.u.pres.expected_ns = pres.expected_ns;
++
++	rc = nx2gfx_submit_host_req(&g_nx2gfx, &req);
++	fput(buf_file);
++	if (rc < 0) {
++		nx2gfx_err("PRESENT", "host scr_present failed for id=%llu (%d)",
++			   (unsigned long long)buf->id, rc);
++		return rc;
++	}
++
++	pres.frame = req.u.pres.frame;
++	pres.present_fence = -1;
++	pres.release_fence = -1;
++
++	if (copy_to_user((void __user *)arg, &pres, sizeof(pres))) {
++		nx2gfx_err("PRESENT", "copy_to_user failed (-EFAULT)");
++		return -EFAULT;
++	}
++	return 0;
++}
++
++static long nx2gfx_ioctl_vsync(struct nx2gfx_client *client, unsigned long arg)
++{
++	u32 on;
++	unsigned long flags;
++	bool changed = false;
++	int rc;
++
++	if (!nx2gfx_user_ptr_ok(arg)) {
++		nx2gfx_err("VSYNC", "bad user pointer %#lx (-EFAULT)", arg);
++		return -EFAULT;
++	}
++	if (copy_from_user(&on, (void __user *)arg, sizeof(on))) {
++		nx2gfx_err("VSYNC", "copy_from_user failed (-EFAULT)");
++		return -EFAULT;
++	}
++	if (on > 1) {
++		nx2gfx_err("VSYNC", "invalid enable=%u (-EINVAL)", on);
++		return -EINVAL;
++	}
++
++	if (on == 1) {
++		struct nx2gfx_host_req req = { .op = NX2GFX_OP_DISPLAY };
++
++		rc = nx2gfx_submit_host_req(&g_nx2gfx, &req);
++		if (rc < 0) {
++			nx2gfx_err("VSYNC", "host display unavailable (%d)", rc);
++			return rc;
++		}
++		rc = nx2gfx_ensure_vsync_worker(&g_nx2gfx);
++		if (rc < 0) {
++			nx2gfx_err("VSYNC", "failed to start vsync worker (%d)", rc);
++			return rc;
++		}
++	}
++
++	spin_lock_irqsave(&client->lock, flags);
++	if (on == 1) {
++		if (!client->vsync_on) {
++			client->vsync_on = true;
++			changed = true;
++		}
++	} else {
++		if (client->vsync_on) {
++			client->vsync_on = false;
++			changed = true;
++		}
++		client->qhead = 0;
++		client->qtail = 0;
++		client->qcount = 0;
++	}
++	spin_unlock_irqrestore(&client->lock, flags);
++
++	if (changed)
++		nx2gfx_vsync_adjust_want(&g_nx2gfx, on ? 1 : -1);
++
++	return 0;
++}
++
++static long nx2gfx_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct nx2gfx_client *client = file->private_data;
++
++	switch (cmd) {
++	case NX2P_GFX_VERSION:
++		return nx2gfx_ioctl_version(arg);
++	case NX2P_GFX_ALLOC:
++		return nx2gfx_ioctl_alloc(arg);
++	case NX2P_GFX_DISPLAY:
++		return nx2gfx_ioctl_display(arg);
++	case NX2P_GFX_PRESENT:
++		return nx2gfx_ioctl_present(arg);
++	case NX2P_GFX_VSYNC:
++		return nx2gfx_ioctl_vsync(client, arg);
++	default:
++		nx2gfx_err("IOCTL", "unknown ioctl %#x on device fd (-ENOTTY)", cmd);
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations nx2gfx_fops = {
++	.owner = THIS_MODULE,
++	.open = nx2gfx_open,
++	.release = nx2gfx_release,
++	.read = nx2gfx_read,
++	.poll = nx2gfx_poll,
++	.unlocked_ioctl = nx2gfx_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++};
++
++/* ---- Shutdown & module init ---- */
++
++static int nx2gfx_reboot_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct nx2gfx_dev *dev = container_of(nb, struct nx2gfx_dev, reboot_nb);
++	lkl_thread_t host_t = 0, vsync_t = 0;
++
++	lkl_ops->mutex_lock(dev->vsync_lock);
++	dev->vsync_stopping = true;
++	dev->vsync_want = 0;
++	if (dev->vsync_thread_up) {
++		vsync_t = dev->vsync_thread;
++		dev->vsync_thread_up = false;
++	}
++	lkl_ops->mutex_unlock(dev->vsync_lock);
++	if (vsync_t) {
++		lkl_ops->sem_up(dev->vsync_sem);
++		lkl_ops->thread_join(vsync_t);
++	}
++
++	lkl_ops->mutex_lock(dev->op_lock);
++	dev->stopping = true;
++	if (dev->host_thread_up) {
++		host_t = dev->host_thread;
++		dev->host_thread_up = false;
++	}
++	lkl_ops->mutex_unlock(dev->op_lock);
++	if (host_t) {
++		lkl_ops->sem_up(dev->op_sem);
++		lkl_ops->thread_join(host_t);
++	}
++
++	return NOTIFY_DONE;
++}
++
++static int __init nx2gfx_init(void)
++{
++	struct nx2gfx_dev *dev = &g_nx2gfx;
++	int rc;
++
++	mutex_init(&dev->init_lock);
++	spin_lock_init(&dev->clients_lock);
++	INIT_LIST_HEAD(&dev->clients);
++
++	dev->op_lock = lkl_ops->mutex_alloc(0);
++	dev->op_sem = lkl_ops->sem_alloc(0);
++	dev->done_lock = lkl_ops->mutex_alloc(0);
++	dev->vsync_lock = lkl_ops->mutex_alloc(0);
++	dev->vsync_sem = lkl_ops->sem_alloc(0);
++	if (!dev->op_lock || !dev->op_sem || !dev->done_lock ||
++	    !dev->vsync_lock || !dev->vsync_sem) {
++		rc = -ENOMEM;
++		goto err_host_sync;
++	}
++
++	dev->irq = lkl_get_free_irq("nx2gfx");
++	if (dev->irq < 0) {
++		rc = dev->irq;
++		goto err_host_sync;
++	}
++
++	rc = request_irq(dev->irq, nx2gfx_irq_handler, IRQF_NOBALANCING, "nx2gfx", dev);
++	if (rc)
++		goto err_irq;
++
++	dev->misc.minor = MISC_DYNAMIC_MINOR;
++	dev->misc.name = "nx2gfx";
++	dev->misc.fops = &nx2gfx_fops;
++	dev->misc.mode = 0666;
++	rc = misc_register(&dev->misc);
++	if (rc)
++		goto err_req_irq;
++
++	dev->reboot_nb.notifier_call = nx2gfx_reboot_notify;
++	register_reboot_notifier(&dev->reboot_nb);
++
++	pr_info("nx2gfx: registered /dev/nx2gfx (ABI %u, irq %d)\n", NX2P_GFX_ABI, dev->irq);
++	return 0;
++
++err_req_irq:
++	free_irq(dev->irq, dev);
++err_irq:
++	lkl_put_irq(dev->irq, "nx2gfx");
++err_host_sync:
++	if (dev->vsync_sem)
++		lkl_ops->sem_free(dev->vsync_sem);
++	if (dev->vsync_lock)
++		lkl_ops->mutex_free(dev->vsync_lock);
++	if (dev->done_lock)
++		lkl_ops->mutex_free(dev->done_lock);
++	if (dev->op_sem)
++		lkl_ops->sem_free(dev->op_sem);
++	if (dev->op_lock)
++		lkl_ops->mutex_free(dev->op_lock);
++	pr_err("nx2gfx: init failed (%d)\n", rc);
++	return rc;
++}
++device_initcall(nx2gfx_init);
++
++MODULE_DESCRIPTION("NX2Phone graphics buffer and display device");
++MODULE_LICENSE("GPL");
+diff --git a/arch/lkl/drivers/nx2p_gfx.h b/arch/lkl/drivers/nx2p_gfx.h
+new file mode 100644
+index 0000000..b304cd5
+--- /dev/null
++++ b/arch/lkl/drivers/nx2p_gfx.h
+@@ -0,0 +1,129 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later WITH Linux-syscall-note
++ * /dev/nx2gfx - picture buffers and the screen, between guest and host.
++ * Project maintainer: EreCore (Dean Schroeder)
++ *
++ * This file is the contract between four parts that are written separately:
++ *   kernel/drivers/nx2gfx.c   the device in the library kernel (WP31)
++ *   guest/gralloc/            allocator and mapper of the phone system (WP31)
++ *   guest/egl/                its EGL and OpenGL ES driver (WP30)
++ *   guest/composer/           its hardware composer (WP32)
++ *   gfx/buffers.c             the host side: textures, CPU copies, screen (WP32)
++ * Changes only through the maintainer of the interface; NX2P_GFX_ABI goes up.
++ *
++ * A buffer is a file descriptor. It can be passed through binder and unix
++ * sockets like any other, and the host frees its memory when the last
++ * descriptor of the last process is closed - also when a process dies. All
++ * processes and the host live in one address space, so an address handed out
++ * here is valid for everybody.
++ *
++ * Row 0 is the top row of the picture, always, in CPU memory and in the
++ * texture. Whoever renders with OpenGL's origin at the bottom turns it.
++ */
++#ifndef NX2P_GFX_H
++#define NX2P_GFX_H
++
++#ifdef __KERNEL__
++#include <linux/ioctl.h>
++#include <linux/types.h>
++#else
++#include <stdint.h>
++#include <sys/ioctl.h>
++typedef uint32_t __nx2p_u32;
++typedef int32_t __nx2p_s32;
++typedef uint64_t __nx2p_u64;
++#endif
++#ifdef __KERNEL__
++typedef __u32 __nx2p_u32;
++typedef __s32 __nx2p_s32;
++typedef __u64 __nx2p_u64;
++#endif
++
++#define NX2P_GFX_ABI 1
++#define NX2P_GFX_DEVICE "/dev/nx2gfx"
++
++/* The numbers of the phone system's own list of pixel formats
++ * (hardware/interfaces/graphics/common), so nobody translates. */
++enum nx2p_gfx_format {
++	NX2P_FMT_RGBA_8888 = 1,
++	NX2P_FMT_RGBX_8888 = 2,
++	NX2P_FMT_RGB_565 = 4,
++	NX2P_FMT_BGRA_8888 = 5,
++	NX2P_FMT_RGBA_FP16 = 0x16,
++	NX2P_FMT_BLOB = 0x21,              /* width bytes, height 1, never a texture */
++	NX2P_FMT_IMPLEMENTATION = 0x22,    /* the driver chooses: RGBA_8888 */
++	NX2P_FMT_YCBCR_420_888 = 0x23,     /* NV12, both planes in one allocation */
++	NX2P_FMT_RGBA_1010102 = 0x2b,
++	NX2P_FMT_R_8 = 0x38,
++	NX2P_FMT_YV12 = 0x32315659,
++};
++
++/* where the newest contents are */
++#define NX2P_BUF_CPU_VALID 1u
++#define NX2P_BUF_GPU_VALID 2u
++
++struct nx2p_gfx_buffer {
++	__nx2p_u32 width, height;          /* in */
++	__nx2p_u32 layers, format;         /* in; layers 1 */
++	__nx2p_u64 usage;                  /* in: BufferUsage bits, kept as they are */
++	char name[64];                     /* in: for the log, may be empty */
++	__nx2p_s32 fd;                     /* out of ALLOC */
++	__nx2p_u32 stride;                 /* out: pixels per row (BLOB: bytes) */
++	__nx2p_u64 size;                   /* out: bytes of the CPU copy */
++	__nx2p_u64 id;                     /* out: never used twice */
++	__nx2p_u32 plane_offset[3], plane_stride[3];   /* out: bytes; for YUV formats */
++	__nx2p_u32 state;                  /* out: NX2P_BUF_* */
++	__nx2p_u32 reserved[3];
++};
++
++#define NX2P_ACCESS_READ  1u
++#define NX2P_ACCESS_WRITE 2u
++struct nx2p_gfx_access {
++	__nx2p_u32 begin;                  /* 1: begin, 0: end (the same mode again) */
++	__nx2p_u32 mode;                   /* NX2P_ACCESS_* */
++	__nx2p_s32 acquire_fence;          /* sync_file or -1; the kernel waits for it */
++	__nx2p_s32 release_fence;          /* out of end: sync_file or -1 (already done) */
++	__nx2p_u64 address;                /* out of begin: the CPU copy, row 0 first */
++};
++
++struct nx2p_gfx_display {
++	__nx2p_u32 width, height;          /* 1280 x 720 */
++	__nx2p_u32 refresh_mhz;            /* 60000 */
++	__nx2p_u32 dpi;
++	__nx2p_u32 docked;
++	__nx2p_u32 reserved[3];
++};
++
++struct nx2p_gfx_present {
++	__nx2p_s32 buffer;                 /* RGBA_8888 or RGBX_8888, size of the display */
++	__nx2p_s32 acquire_fence;          /* the host waits for it before it reads the buffer */
++	__nx2p_u64 expected_ns;            /* CLOCK_MONOTONIC, 0: next refresh */
++	__nx2p_u64 frame;                  /* out: number of this picture */
++	__nx2p_s32 present_fence;          /* out: signals when it is on the screen; -1 if the host cannot say */
++	__nx2p_s32 release_fence;          /* out: the previous picture's buffer is free after it; -1: already */
++};
++
++/* read() and poll() on /dev/nx2gfx itself: whole events only */
++enum { NX2P_EV_VSYNC = 1, NX2P_EV_DISPLAY = 2 };
++struct nx2p_gfx_event {
++	__nx2p_u32 type, value;
++	__nx2p_u64 ns;                     /* CLOCK_MONOTONIC */
++	__nx2p_u64 count;                  /* refreshes since the start: a jump shows missed ones */
++};
++
++/* on /dev/nx2gfx */
++#define NX2P_GFX_VERSION   _IOR('N', 0x00, __nx2p_u32)
++#define NX2P_GFX_ALLOC     _IOWR('N', 0x01, struct nx2p_gfx_buffer)
++#define NX2P_GFX_DISPLAY   _IOR('N', 0x10, struct nx2p_gfx_display)
++#define NX2P_GFX_PRESENT   _IOWR('N', 0x11, struct nx2p_gfx_present)
++#define NX2P_GFX_VSYNC     _IOW('N', 0x12, __nx2p_u32)      /* events on (1) or off (0) for this descriptor */
++/* on a buffer's descriptor */
++#define NX2P_BUF_INFO      _IOR('N', 0x20, struct nx2p_gfx_buffer)
++#define NX2P_BUF_ACCESS    _IOWR('N', 0x21, struct nx2p_gfx_access)
++
++/* the same layout for kernel, bionic, glibc and newlib */
++_Static_assert(sizeof(struct nx2p_gfx_buffer) == 152 && sizeof(struct nx2p_gfx_access) == 24 && sizeof(struct nx2p_gfx_display) == 32 &&
++	       sizeof(struct nx2p_gfx_present) == 32 && sizeof(struct nx2p_gfx_event) == 24, "nx2p_gfx.h layout");
++
++/* Errors are the usual ones: EINVAL for a bad argument, ENOMEM, EBADF for a
++ * descriptor that is no buffer, ENODEV when the host has no GPU session. */
++#endif
+diff --git a/drivers/dma-buf/Kconfig b/drivers/dma-buf/Kconfig
+index b46eb8a..23c3908 100644
+--- a/drivers/dma-buf/Kconfig
++++ b/drivers/dma-buf/Kconfig
+@@ -21,7 +21,6 @@ config SW_SYNC
+ 	bool "Sync File Validation Framework"
+ 	default n
+ 	depends on SYNC_FILE
+-	depends on DEBUG_FS
+ 	help
+ 	  A sync object driver that uses a 32bit counter to coordinate
+ 	  synchronization.  Useful when there is no hardware primitive backing
+diff --git a/drivers/dma-buf/sync_debug.c b/drivers/dma-buf/sync_debug.c
+index 67cd695..4f61871 100644
+--- a/drivers/dma-buf/sync_debug.c
++++ b/drivers/dma-buf/sync_debug.c
+@@ -6,9 +6,12 @@
+  */
+ 
+ #include <linux/debugfs.h>
++#include <linux/miscdevice.h>
+ #include "sync_debug.h"
+ 
++#ifdef CONFIG_DEBUG_FS
+ static struct dentry *dbgfs;
++#endif
+ 
+ static LIST_HEAD(sync_timeline_list_head);
+ static DEFINE_SPINLOCK(sync_timeline_list_lock);
+@@ -31,6 +34,7 @@ void sync_timeline_debug_remove(struct sync_timeline *obj)
+ 	spin_unlock_irqrestore(&sync_timeline_list_lock, flags);
+ }
+ 
++#ifdef CONFIG_DEBUG_FS
+ static const char *sync_status_str(int status)
+ {
+ 	if (status < 0)
+@@ -104,9 +108,18 @@ static int sync_info_debugfs_show(struct seq_file *s, void *unused)
+ }
+ 
+ DEFINE_SHOW_ATTRIBUTE(sync_info_debugfs);
++#endif
++
++static struct miscdevice sw_sync_miscdev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "sw_sync",
++	.fops = &sw_sync_debugfs_fops,
++	.mode = 0666,
++};
+ 
+ static __init int sync_debugfs_init(void)
+ {
++#ifdef CONFIG_DEBUG_FS
+ 	dbgfs = debugfs_create_dir("sync", NULL);
+ 
+ 	/*
+@@ -118,6 +131,8 @@ static __init int sync_debugfs_init(void)
+ 				   &sync_info_debugfs_fops);
+ 	debugfs_create_file_unsafe("sw_sync", 0644, dbgfs, NULL,
+ 				   &sw_sync_debugfs_fops);
++#endif
++	misc_register(&sw_sync_miscdev);
+ 
+ 	return 0;
+ }

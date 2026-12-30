@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The key service in software, see tools/bionic/keys.sh. keystore2
+# waits for it and is critical: without it init ends the start.
+# Project maintainer: EreCore (Dean Schroeder)
+service vendor.keymint-nx2 /vendor/bin/hw/vendor.nx2.security.keymint-service
+    interface aidl android.hardware.security.keymint.IKeyMintDevice/default
+    interface aidl android.hardware.security.secureclock.ISecureClock/default
+    interface aidl android.hardware.security.sharedsecret.ISharedSecret/default
+    interface aidl android.hardware.security.keymint.IRemotelyProvisionedComponent/default
+    class early_hal
+    user nobody

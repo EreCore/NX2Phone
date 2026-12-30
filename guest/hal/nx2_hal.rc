@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The small hardware services of NX2Phone, see guest/hal.
+# Project maintainer: EreCore (Dean Schroeder)
+service vendor.nx2-hal /vendor/bin/hw/vendor.nx2.hal-service
+    interface aidl android.hardware.sensors.ISensors/default
+    interface aidl android.hardware.health.IHealth/default
+    interface aidl android.hardware.power.IPower/default
+    interface aidl android.hardware.audio.core.IConfig/default
+    interface aidl android.hardware.audio.core.IModule/default
+    interface aidl android.hardware.audio.effect.IFactory/default
+    class hal
+    user system
+    group system audio
+    capabilities SYS_NICE

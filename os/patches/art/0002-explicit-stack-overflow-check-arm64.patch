@@ -1,0 +1,90 @@
+From c5681058bc9b91cb5787c351cd7f0fe35b1e7516 Mon Sep 17 00:00:00 2001
+From: Anti-Gravity <agy@localhost>
+Date: Fri, 25 Dec 2026 14:46:40 +0100
+Subject: [PATCH 2/5] art: emit explicit ARM64 stack overflow check when
+ implicit checks are disabled
+
+Implement explicit stack overflow probing in CodeGeneratorARM64::GenerateFrameEntry
+when !GetCompilerOptions().GetImplicitStackOverflowChecks().
+
+Fast path compares sp against Thread::StackEndOffset(x19) (3 insns / 12 B vs
+2 insns / 8 B implicit; +1 insn / +4 B) and branches on lo to a cold
+StackOverflowSlowPathARM64 (+2 insns / +8 B) that tail-jumps via br to
+kQuickThrowStackOverflow before creating the callee frame.
+---
+ compiler/optimizing/code_generator_arm64.cc | 52 +++++++++++++++++----
+ 1 file changed, 43 insertions(+), 9 deletions(-)
+
+diff --git a/compiler/optimizing/code_generator_arm64.cc b/compiler/optimizing/code_generator_arm64.cc
+index 07438cf..b18e188 100644
+--- a/compiler/optimizing/code_generator_arm64.cc
++++ b/compiler/optimizing/code_generator_arm64.cc
+@@ -427,6 +427,32 @@ class NullCheckSlowPathARM64 : public SlowPathCodeARM64 {
+   DISALLOW_COPY_AND_ASSIGN(NullCheckSlowPathARM64);
+ };
+ 
++class StackOverflowSlowPathARM64 : public SlowPathCodeARM64 {
++ public:
++  StackOverflowSlowPathARM64() : SlowPathCodeARM64(/*instruction=*/ nullptr) {}
++
++  void EmitNativeCode(CodeGenerator* codegen) override {
++    CodeGeneratorARM64* arm64_codegen = down_cast<CodeGeneratorARM64*>(codegen);
++    MacroAssembler* masm = arm64_codegen->GetVIXLAssembler();
++    __ Bind(GetEntryLabel());
++    // Tail-jump to art_quick_throw_stack_overflow before creating our frame so
++    // SP and LR match the caller frame, matching StackOverflowHandler::Action.
++    UseScratchRegisterScope temps(masm);
++    Register temp = temps.AcquireX();
++    ThreadOffset64 entrypoint_offset =
++        GetThreadOffset<kArm64PointerSize>(kQuickThrowStackOverflow);
++    __ Ldr(temp, MemOperand(tr, entrypoint_offset.Int32Value()));
++    __ Br(temp);
++  }
++
++  bool IsFatal() const override { return true; }
++
++  const char* GetDescription() const override { return "StackOverflowSlowPathARM64"; }
++
++ private:
++  DISALLOW_COPY_AND_ASSIGN(StackOverflowSlowPathARM64);
++};
++
+ class SuspendCheckSlowPathARM64 : public SlowPathCodeARM64 {
+  public:
+   SuspendCheckSlowPathARM64(HSuspendCheck* instruction, HBasicBlock* successor)
+@@ -1605,15 +1631,23 @@ void CodeGeneratorARM64::GenerateFrameEntry() {
+   if (do_overflow_check) {
+     UseScratchRegisterScope temps(masm);
+     Register temp = temps.AcquireX();
+-    DCHECK(GetCompilerOptions().GetImplicitStackOverflowChecks());
+-    __ Sub(temp, sp, static_cast<int32_t>(GetStackOverflowReservedBytes(InstructionSet::kArm64)));
+-    {
+-      // Ensure that between load and RecordPcInfo there are no pools emitted.
+-      ExactAssemblyScope eas(GetVIXLAssembler(),
+-                             kInstructionSize,
+-                             CodeBufferCheckScope::kExactSize);
+-      __ ldr(wzr, MemOperand(temp, 0));
+-      RecordPcInfoForFrameOrBlockEntry();
++    if (GetCompilerOptions().GetImplicitStackOverflowChecks()) {
++      __ Sub(temp, sp, static_cast<int32_t>(GetStackOverflowReservedBytes(InstructionSet::kArm64)));
++      {
++        // Ensure that between load and RecordPcInfo there are no pools emitted.
++        ExactAssemblyScope eas(GetVIXLAssembler(),
++                               kInstructionSize,
++                               CodeBufferCheckScope::kExactSize);
++        __ ldr(wzr, MemOperand(temp, 0));
++        RecordPcInfoForFrameOrBlockEntry();
++      }
++    } else {
++      SlowPathCodeARM64* slow_path =
++          new (GetScopedAllocator()) StackOverflowSlowPathARM64();
++      AddSlowPath(slow_path);
++      __ Ldr(temp, MemOperand(tr, Thread::StackEndOffset<kArm64PointerSize>().Int32Value()));
++      __ Cmp(sp, temp);
++      __ B(lo, slow_path->GetEntryLabel());
+     }
+   }
+ 
+-- 
+2.56.1
+

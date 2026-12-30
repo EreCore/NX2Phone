@@ -1,0 +1,105 @@
+nx2: Binder's receive buffers from a pool of their own
+
+Without an MMU the 1 MiB that every process maps has to be in one piece. After
+the page cache has filled the memory there is none left. binder_pool_mb=<MiB>
+sets memory aside at boot.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/drivers/android/binder_alloc.c b/drivers/android/binder_alloc.c
+index 8324de3..4601b30 100644
+--- a/drivers/android/binder_alloc.c
++++ b/drivers/android/binder_alloc.c
+@@ -8,6 +8,8 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <linux/genalloc.h>
++#include <linux/moduleparam.h>
+ #include <linux/list.h>
+ #include <linux/sched/mm.h>
+ #include <linux/module.h>
+@@ -1091,6 +1093,57 @@ void binder_alloc_deferred_release(struct binder_alloc *alloc)
+ }
+ EXPORT_SYMBOL_IF_KUNIT(binder_alloc_deferred_release);
+ #else /* !CONFIG_MMU */
++/*
++ * Every process maps up to 1 MiB, and here it has to be in one piece. Once the
++ * page cache has filled the memory there are few such pieces left, and nothing
++ * can be moved together. binder_pool_mb=<MiB> on the command line sets some
++ * aside at boot; without it, or when it is used up, the buddy allocator gives.
++ */
++static unsigned int binder_pool_mb;
++core_param(binder_pool_mb, binder_pool_mb, uint, 0444);
++static struct gen_pool *binder_pool;
++
++static int __init binder_pool_init(void)
++{
++	const size_t piece = min_t(size_t, SZ_4M, PAGE_SIZE << MAX_PAGE_ORDER);
++	size_t have = 0;
++
++	if (!binder_pool_mb)
++		return 0;
++	binder_pool = gen_pool_create(PAGE_SHIFT, NUMA_NO_NODE);
++	while (binder_pool && have < (size_t)binder_pool_mb << 20) {
++		void *p = alloc_pages_exact(piece, GFP_KERNEL | __GFP_NOWARN);
++
++		if (!p)
++			break;
++		if (gen_pool_add(binder_pool, (unsigned long)p, piece, NUMA_NO_NODE)) {
++			free_pages_exact(p, piece);
++			break;
++		}
++		have += piece;
++	}
++	pr_info("binder: %zu of %u MiB set aside for receive buffers\n", have >> 20, binder_pool_mb);
++	return 0;
++}
++core_initcall(binder_pool_init);
++
++static void *binder_buf_get(size_t size)
++{
++	void *buf = binder_pool ? (void *)gen_pool_alloc(binder_pool, size) : NULL;
++
++	if (buf)
++		return memset(buf, 0, size);
++	return alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO | __GFP_RETRY_MAYFAIL);
++}
++
++static void binder_buf_put(void *buf, size_t size)
++{
++	if (binder_pool && gen_pool_has_addr(binder_pool, (unsigned long)buf, size))
++		gen_pool_free(binder_pool, (unsigned long)buf, size);
++	else
++		free_pages_exact(buf, size);
++}
++
+ /*
+  * Allocate one contiguous, zeroed receive buffer for a binder_proc on NOMMU.
+  * The kernel, runtime, and guest share one flat address space, so the kernel
+@@ -1122,7 +1175,7 @@ unsigned long binder_alloc_nommu_map(struct binder_alloc *alloc, size_t size)
+ 	alloc->buffer_size = size;
+ 	mutex_unlock(&binder_alloc_mmap_lock);
+ 
+-	buf = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO);
++	buf = binder_buf_get(size);
+ 	if (!buf) {
+ 		ret = -ENOMEM;
+ 		failure_string = "alloc buffer memory";
+@@ -1152,7 +1205,7 @@ unsigned long binder_alloc_nommu_map(struct binder_alloc *alloc, size_t size)
+ 	return alloc->vm_start;
+ 
+ err_alloc_buf_struct_failed:
+-	free_pages_exact(buf, size);
++	binder_buf_put(buf, size);
+ err_alloc_mem_failed:
+ 	mutex_lock(&binder_alloc_mmap_lock);
+ 	alloc->buffer_size = 0;
+@@ -1232,7 +1285,7 @@ void binder_alloc_deferred_release(struct binder_alloc *alloc)
+ 	mutex_unlock(&alloc->mutex);
+ 
+ 	if (buf && buf_size)
+-		free_pages_exact(buf, buf_size);
++		binder_buf_put(buf, buf_size);
+ 
+ 	binder_alloc_debug(BINDER_DEBUG_OPEN_CLOSE,
+ 			   "%s: %d buffers %d, pages %zu\n",

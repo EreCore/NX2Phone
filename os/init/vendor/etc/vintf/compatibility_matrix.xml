@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- What this device wants from the system part: nothing beyond the version it is made for. -->
+<!-- Project maintainer: EreCore (Dean Schroeder) -->
+<compatibility-matrix version="9.0" type="device">
+    <system-sdk>
+        <version>37</version>
+    </system-sdk>
+</compatibility-matrix>

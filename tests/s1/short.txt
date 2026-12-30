@@ -1,0 +1,5 @@
+# a short list for the test that ends in the middle
+guest_pidfd|0|/usr/bin/pidfd||30|0
+guest_shmro|0|/usr/bin/shmro||30|0
+guest_wake|0|/usr/bin/wake||30|0
+gralloc_core|0|/usr/bin/gralloc_test||30|1

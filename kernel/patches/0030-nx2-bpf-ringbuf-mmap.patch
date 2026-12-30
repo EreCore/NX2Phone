@@ -1,0 +1,95 @@
+nx2: programs map BPF ring buffers
+
+Without an MMU the mapping is the kernel's memory itself. Each one holds the
+map, so that it lives on when only the descriptor is closed; the runtime tells
+when the mapping goes (nx2_dev_unmap).
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 3bb60c1..ab3ebdf 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -495,8 +495,16 @@ int binder_nommu_unmap(unsigned long addr, unsigned long len);
+ 
+ /* Notify NOMMU device drivers when the runtime unmaps a direct device range
+  * (e.g. munmap() before close() on Binder). */
++#if defined(CONFIG_BPF_SYSCALL) && !defined(CONFIG_MMU)
++int bpf_ringbuf_nommu_unmap(unsigned long addr, unsigned long len);
++#endif
++
+ SYSCALL_DEFINE2(nx2_dev_unmap, unsigned long, addr, unsigned long, len)
+ {
++#if defined(CONFIG_BPF_SYSCALL) && !defined(CONFIG_MMU)
++	if (bpf_ringbuf_nommu_unmap(addr, len))
++		return 0;
++#endif
+ #if defined(CONFIG_ANDROID_BINDER_IPC) && !defined(CONFIG_MMU)
+ 	return binder_nommu_unmap(addr, len);
+ #else
+diff --git a/kernel/bpf/ringbuf.c b/kernel/bpf/ringbuf.c
+index bba504a..ea0ff68 100644
+--- a/kernel/bpf/ringbuf.c
++++ b/kernel/bpf/ringbuf.c
+@@ -283,17 +283,59 @@ static int ringbuf_map_get_next_key(struct bpf_map *map, void *key,
+ }
+ 
+ #ifndef CONFIG_MMU
+-/* The memory itself is the mapping: programs and kernel share one address space. */
++/* The memory itself is the mapping: programs and kernel share one address space.
++ * The map has to live as long as someone uses it, even after its descriptor is
++ * closed, so every mapping holds it until the runtime says that it is gone. */
++struct ringbuf_nommu_map {
++	struct list_head list;
++	struct bpf_map *map;
++	unsigned long addr, len;
++	int tgid;
++};
++static LIST_HEAD(ringbuf_nommu_maps);
++static DEFINE_MUTEX(ringbuf_nommu_lock);
++
+ static unsigned long ringbuf_map_get_unmapped_area(struct file *filp, unsigned long addr,
+ 						   unsigned long len, unsigned long pgoff, unsigned long flags)
+ {
+ 	struct bpf_map *map = filp->private_data;
+ 	struct bpf_ringbuf_map *rb_map = container_of(map, struct bpf_ringbuf_map, map);
+ 	const unsigned long first = pgoff + RINGBUF_PGOFF, pages = PAGE_ALIGN(len) >> PAGE_SHIFT;
++	struct ringbuf_nommu_map *m;
+ 
+-	if (first < pgoff || first + pages < first || first + pages > rb_map->rb->nr_pages)
++	if (!len || first < pgoff || first + pages < first || first + pages > rb_map->rb->nr_pages)
+ 		return -EINVAL;
+-	return (unsigned long)rb_map->rb + (first << PAGE_SHIFT);
++	m = kmalloc(sizeof(*m), GFP_KERNEL);
++	if (!m)
++		return -ENOMEM;
++	bpf_map_inc(map);
++	m->map = map;
++	m->addr = (unsigned long)rb_map->rb + (first << PAGE_SHIFT);
++	m->len = pages << PAGE_SHIFT;
++	m->tgid = current->tgid;
++	mutex_lock(&ringbuf_nommu_lock);
++	list_add(&m->list, &ringbuf_nommu_maps);
++	mutex_unlock(&ringbuf_nommu_lock);
++	return m->addr;
++}
++
++/* 1: it was one of ours. Several processes can have the same addresses. */
++int bpf_ringbuf_nommu_unmap(unsigned long addr, unsigned long len)
++{
++	struct ringbuf_nommu_map *m, *hit = NULL;
++
++	mutex_lock(&ringbuf_nommu_lock);
++	list_for_each_entry(m, &ringbuf_nommu_maps, list)
++		if (m->addr == addr && m->len == PAGE_ALIGN(len) && (!hit || m->tgid == current->tgid))
++			hit = m;
++	if (hit)
++		list_del(&hit->list);
++	mutex_unlock(&ringbuf_nommu_lock);
++	if (!hit)
++		return 0;
++	bpf_map_put(hit->map);
++	kfree(hit);
++	return 1;
+ }
+ #endif
+ 

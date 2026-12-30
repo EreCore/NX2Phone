@@ -1,0 +1,38 @@
+nx2: the dex files of a JAR are mapped read-only
+
+ART maps them private and writable, in case somebody wants to change them.
+Without an MMU that is a copy of 70 MiB for every process; mapped read-only,
+our runtime keeps one for all. Who does write asks first (EnableWrite), and
+gets a copy of its own then.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/libartbase/base/zip_archive.cc b/libartbase/base/zip_archive.cc
+index de7abc5..da8fe75 100644
+--- a/libartbase/base/zip_archive.cc
++++ b/libartbase/base/zip_archive.cc
+@@ -138,7 +138,9 @@ MemMap ZipEntry::MapDirectlyFromFile(const char* zip_filename, std::string* erro
+ 
+   MemMap map =
+       MemMap::MapFile(GetUncompressedLength(),  // Byte count
+-                      PROT_READ | PROT_WRITE,
++                      // NX2Phone: without an MMU a private writable mapping is a copy for every
++                      // process, a read-only one is there once for all of them.
++                      PROT_READ,
+                       MAP_PRIVATE,
+                       zip_fd,
+                       offset,
+diff --git a/libdexfile/dex/dex_file_loader.cc b/libdexfile/dex/dex_file_loader.cc
+index 96b3e5e..90ad99a 100644
+--- a/libdexfile/dex/dex_file_loader.cc
++++ b/libdexfile/dex/dex_file_loader.cc
+@@ -103,7 +103,9 @@ class MemMapContainer : public DexFileContainer {
+   }
+ 
+   bool DisableWrite() override {
+-    CHECK(!IsReadOnly());
++    if (IsReadOnly()) {
++      return mem_map_.IsValid();  // NX2Phone: mapped that way (zip_archive.cc)
++    }
+     if (!mem_map_.IsValid()) {
+       return false;
+     } else {

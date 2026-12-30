@@ -1,0 +1,18 @@
+# NX2Phone: properties of the device for the graphics stage.
+# Project maintainer: EreCore (Dean Schroeder)
+ro.hardware=nx2
+ro.hardware.egl=nx2
+ro.sf.lcd_density=240
+# Skia on OpenGL ES: our driver has no Vulkan side yet
+debug.renderengine.backend=skiaglthreaded
+# preparing all shaders first would keep the screen black for a long time
+service.sf.prime_shader_cache=0
+# keymaster waits for it; ours is as old as the system's (ro.build.version.security_patch)
+ro.vendor.build.security_patch=2026-12-01
+# only 64 bit: init.rc names files after it
+ro.bionic.arch=arm64
+ro.bionic.cpu_variant=cortex-a76
+# init makes ro.product.cpu.abilist* of these
+ro.vendor.product.cpu.abilist=arm64-v8a
+ro.vendor.product.cpu.abilist64=arm64-v8a
+ro.vendor.product.cpu.abilist32=

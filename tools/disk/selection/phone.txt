@@ -1,0 +1,115 @@
+# Disk "phone": the whole system with Java, from the Zygote to the home screen.
+# Project maintainer: EreCore (Dean Schroeder)
+include core.txt
+size 2600
+
+# All modules, because the class path is compiled over all of them (tools/art/classpath.py)
+module com.android.adbd  # libadbconnection of the Java runtime
+module com.android.adservices  # class path
+module com.android.appsearch  # search, started by system_server
+module com.android.art  # Java runtime, our version takes the place of the libraries
+module com.android.bt  # class path
+module com.android.compos  # service-compos
+module com.android.crashrecovery  # RescueParty and PackageWatchdog
+module com.android.devicelock  # class path
+module com.android.extservices  # notifications, demanded by system_server
+module com.android.healthfitness  # class path
+module com.android.i18n  # languages and characters, with libicu_jni of the Java runtime
+module com.android.ipsec  # class path
+module com.android.media  # media readers and class path
+module com.android.mediaprovider  # files and media
+module com.android.nfcservices  # class path
+module com.android.npumanager  # class path
+module com.android.ondevicepersonalization  # class path
+module com.android.permission  # permissions, demanded by system_server
+module com.android.profiling  # class path
+module com.android.rkpd  # class path
+module com.android.scheduling  # class path
+module com.android.telephonycore  # class path
+module com.android.uprobestats  # class path
+module com.android.uwb  # class path
+module com.android.webapp  # class path
+module com.android.wifi  # class path
+file /apex/com.android.virt/javalib/** /apex/com.android.virt/etc/classpaths/** /apex/com.android.virt/apex_manifest.pb  # class path, without the virtual machines
+
+file /system/framework/*.jar /system/framework/framework-res.apk /system/framework/org.lineageos.platform-res.apk  # classes and pictures of the system
+file /system/etc/** /system/usr/** /system/fonts/**  # permissions, key layouts, fonts
+file /product/etc/** /system_ext/etc/**  # the same descriptions of the other parts
+load libandroid.so libandroid_servers.so libaaudio.so libamidi.so libcamera2ndk.so libjnigraphics.so  # the Zygote loads them for the apps in advance
+load libOpenMAXAL.so libOpenSLES.so libRS.so libRSCacheDir.so libstdc++.so libwebviewchromium_plat_support.so  # the same
+load libcompiler_rt.so libmediandk.so libnativehelper.so libvulkan.so libneuralnetworks.so libicu.so  # the same
+load adb_jni_pairing_server_flags_cc_lib.so libalarm_jni.so libaudioeffect_jni.so libcore_jni_flags_c.so libdrmframework_jni.so libhidcommand_jni.so libmedia_jni.so libmedia_jni_utils.so libmonkey_jni.so libperfetto_framework_jni.so libprintspooler_jni.so librs_jni.so librtp_jni.so libtrust_token_jni.so libuinputcommand_jni.so libukey2_jni.so libusb4_policies_jni.so libvintf_jni.so  # the classes of the system load them themselves (System.loadLibrary)
+load libsoundpool.so libFFTEm.so libfilterfw.so libfilterpack_imageproc.so libfdtrack.so libsubmerge_java.so libwebviewchromium_loader.so libdrm.so  # the classes call them by name
+load libRS_internal.so libRSDriver.so libRSCpuRef.so  # loads libRS.so when it is used for the first time; without it an app jumped into nothing at its first video
+missing libRSDriver_RSoV.so  # RenderScript over Vulkan, only with debug.rs.rsov, not there in the original either
+load libaudiohal@aidl.so  # the way from audioserver to our sound service (guest/hal)
+
+# programs of the system, only free ones
+file /system/priv-app/SettingsProvider/** /system_ext/priv-app/LineageSettingsProvider/**  # settings, run in system_server
+file /system/priv-app/PackageInstaller/** /system/app/ExtShared/** /system/priv-app/Shell/**  # demanded by PackageManager
+file /system/priv-app/FusedLocation/** /system/priv-app/NetworkStack/** /system/priv-app/InputDevices/**  # location, network, keyboards
+file /system/priv-app/ExternalStorageProvider/** /system/priv-app/DownloadProvider/** /system/priv-app/LocalTransport/**  # storage, backup
+file /system/priv-app/ContactsProvider/** /system/priv-app/TelephonyProvider/** /system/priv-app/BlockedNumberProvider/** /system/priv-app/UserDictionaryProvider/**  # databases
+file /system/priv-app/IntentResolver/** /system/app/KeyChain/** /system/app/CertInstaller/**  # chooser and keys
+file /system/app/CompanionDeviceManager/** /system/priv-app/CredentialManager/**  # system_server looks for them by name
+file /product/app/webview/**  # web pages in other apps: logins, advertising, video players (webview.py)
+file /system/app/HTMLViewer/**  # shows HTML files, and in Settings the licenses of everything on the disk
+file /product/app/ModuleMetadata/**  # list of the modules, ActivityManager reads it at the start
+file /system/priv-app/CalendarProvider/** /system/priv-app/SoundPicker/** /system/priv-app/VpnDialogs/** /system/priv-app/ProxyHandler/** /system/priv-app/SharedStorageBackup/** /system/priv-app/DownloadProviderUi/** /system/priv-app/DocumentsUI/**  # small programs that others call
+file /system/apex/*.capex /system/apex/*.apex /system_ext/apex/*.apex  # PackageManager reads the package file of each module
+file /system_ext/priv-app/SystemUI/** /system_ext/priv-app/Launcher3QuickStep/** /system_ext/priv-app/Settings/**  # user interface
+
+# The first apps
+file /product/app/ExactCalculator/** /product/app/DeskClock/** /product/app/Etar/** /product/app/Glimpse/** /product/app/Twelve/**  # calculator, clock, calendar, gallery, music
+module com.android.media.swcodec  # decoders for music, ringtones and key tones
+program /system/bin/mediacodeclist_generator  # writes the list of decoders; without it mediaserver waits for ever, and with it the file storage
+file /product/media/audio/ui/** /product/media/audio/notifications/**  # key tones and notifications
+file /product/media/audio/ringtones/A*.ogg /product/media/audio/ringtones/O*.ogg /product/media/audio/alarms/A*.ogg /product/media/audio/alarms/H*.ogg  # a selection of ringtones and alarms
+file /product/app/LatinIME/**  # on-screen keyboard
+file /system_ext/priv-app/LineageParts/** /system_ext/priv-app/StorageManager/** /system/app/EasterEgg/**  # parts of Settings, the game behind the version number
+program /system/bin/cmd  # commands to system_server, for the scripts below
+file /system/bin/settings /system/bin/input /system/bin/am /system/bin/pm /system/bin/wm /system/bin/svc /system/bin/locksettings
+
+load libartpalette-system.so  # the Java runtime loads them when it starts
+missing libagent.so  # name of an example in the help text of the Java runtime
+missing libplugin.so  # the same
+missing libartbased.so  # version for debugging
+missing libnfc_vendor_extn.so  # from the manufacturer of an NFC chip
+missing libsndcardparser.so  # description of a sound card, from the manufacturer
+missing libvm_payload.so  # only in virtual machines
+missing libLiteRtGpuAccelerator.so  # accelerators that the WebView asks for
+missing libLiteRtVulkanAccelerator.so  # the same
+missing libLiteRtWebGpuAccelerator.so  # the same
+missing libVkLayer_GLES_RenderDoc.so  # debugging for graphics, the same
+drop /system/fonts/NotoSerifCJK-Regular.ttc  # 25 MiB that are read completely at the start; Chinese, Japanese and Korean are in the other font
+drop /system/bin/bootanimation  # the program itself plays the start animation (stage/animation.c)
+drop /system/etc/init/bootanim.rc  # the same
+drop /product/media/bootanimation*.zip  # the same
+no32bit # the runtime only runs 64-bit programs
+# What the console does not have: camera, USB device side, Wi-Fi driver, the tablet's compute core and watchdog
+drop /system/etc/init/hw/init.boringssl.zygote64.rc  # self-tests of the encryption for a certification, two programs at every start
+drop /system/etc/init/misctrl.rc  # reads a partition that does not exist
+drop /system/etc/init/cameraserver.rc  # no camera
+drop /system/etc/init/virtual_camera.hal.rc  # no camera
+drop /system/etc/init/usbd.rc  # the console belongs to the game, we are no USB device
+drop /apex/com.android.wifi/lib64/**  # belonged to Android's Wi-Fi service, ours is there in its place (guest/wifi)
+drop /system/framework/oat/arm64/apex@com.android.wifi@javalib@service-wifi.jar@classes.*  # the same
+drop /system_ext/etc/init/wificond.rc  # the console itself handles the Wi-Fi
+drop /system_ext/etc/init/vendor.google.edgetpu_app_service@1.0-service.rc  # the tablet's compute core
+drop /system_ext/etc/init/init.gs_watchdogd.rc  # watchdog of the tablet
+drop /system_ext/etc/init/adb_root.rc  # no adb
+# Programs of the modules that have nothing to do here: each that runs costs about 200 MiB. Their classes stay, the class path needs them
+drop /apex/com.android.adservices/priv-app/**  # advertising
+drop /apex/com.android.bt/app/**  # the radio belongs to the console
+drop /apex/com.android.nfcservices/priv-app/**  # the same
+drop /apex/com.android.wifi/app/**  # login window for Wi-Fi
+drop /apex/com.android.compos/app/**  # virtual machines
+drop /apex/com.android.devicelock/priv-app/**  # lock for devices that are paid in instalments
+drop /apex/com.android.devicelock/etc/permissions/**  # without this feature system_server does not start their service, which demands the program
+drop /apex/com.android.healthfitness/app/**  # backup of the health data. The program itself stays: system_server demands its permissions
+drop /apex/com.android.ondevicepersonalization/app/**  # evaluates the user
+drop /apex/com.android.ondevicepersonalization/priv-app/**  # the same
+drop /apex/com.android.rkpd/priv-app/**  # certificates from the manufacturer
+drop /apex/com.android.webapp/priv-app/**  # needs the WebView
+drop /system/etc/preloaded-classes  # 18,595 classes that a phone loads once for all. Here each process would do it for itself: two seconds and much memory
+proprietary proprietary.txt  # settings and data of the Pixel Tablet that belong to Google. The rest is made from open sources

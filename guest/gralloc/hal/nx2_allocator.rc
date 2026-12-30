@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Init service definition for the NX2Phone AIDL graphics allocator HAL.
+# Project maintainer: EreCore (Dean Schroeder)
+service vendor.gralloc-allocator-nx2 /vendor/bin/hw/vendor.nx2.graphics.allocator-service
+    interface aidl android.hardware.graphics.allocator.IAllocator/default
+    class hal animation
+    user system
+    group graphics drmrpc
+    capabilities SYS_NICE
+    onrestart restart surfaceflinger
+    task_profiles ServiceCapacityLow

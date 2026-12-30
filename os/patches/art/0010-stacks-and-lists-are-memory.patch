@@ -1,0 +1,53 @@
+nx2: stacks and lists that are memory from the start
+
+On a phone a stack of 1 MiB and a list of 8 MiB cost what is used of them. Here
+they are memory from the start: with 45 programs the stacks of 290 Java threads
+took 295 MiB and ART's two lists of new objects 160 MiB.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/runtime/gc/heap.cc b/runtime/gc/heap.cc
+--- a/runtime/gc/heap.cc
++++ b/runtime/gc/heap.cc
+@@ -180,7 +180,10 @@
+ // Verify objet has a small allocation stack size since searching the allocation stack is slow.
+ static constexpr size_t kVerifyObjectAllocationStackSize = 16 * KB /
+     sizeof(mirror::HeapReference<mirror::Object>);
+-static constexpr size_t kDefaultAllocationStackSize = 8 * MB /
++// NX2Phone: there are two of these lists, and here they are memory from the start, 16 MiB in every
++// program. A quarter of a million new objects between two collections is what 8 MiB of heap hold;
++// when a list is full, a sticky collection empties it.
++static constexpr size_t kDefaultAllocationStackSize = 1 * MB /
+     sizeof(mirror::HeapReference<mirror::Object>);
+ 
+ // If we violate BOTH of the following constraints, we throw OOME.
+diff --git a/runtime/thread.cc b/runtime/thread.cc
+--- a/runtime/thread.cc
++++ b/runtime/thread.cc
+@@ -785,6 +785,18 @@
+   return FromManagedThread(soa.Self(), soa.Decode<mirror::Object>(java_thread));
+ }
+ 
++// NX2Phone: a stack is memory from the start here, not page by page as it is used. For the programs
++// of the system the runtime says how much of it is for native code ("<KiB for Java>,<KiB for
++// native threads>"); the user's own apps get what they get on every phone.
++static size_t NativePartOfStack() {
++  static const size_t bytes = [] {
++    const char* sizes = getenv("NX2_STACKS");
++    const size_t kib = sizes == nullptr ? 0u : strtoul(sizes, nullptr, 10);
++    return kib >= 128u && kib < 1024u ? kib * KB : 1 * MB;
++  }();
++  return bytes;
++}
++
+ static size_t FixStackSize(size_t stack_size) {
+   // A stack size of zero means "use the default".
+   if (stack_size == 0) {
+@@ -793,7 +805,7 @@
+ 
+   // Dalvik used the bionic pthread default stack size for native threads,
+   // so include that here to support apps that expect large native stacks.
+-  stack_size += 1 * MB;
++  stack_size += NativePartOfStack();
+ 
+   // Under sanitization, frames of the interpreter may become bigger, both for C code as
+   // well as the ShadowFrame. Ensure a larger minimum size. Otherwise initialization

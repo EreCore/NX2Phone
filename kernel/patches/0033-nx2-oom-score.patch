@@ -1,0 +1,25 @@
+nx2: each process has its own oom_score_adj
+
+Processes that share their memory get the same value, and here all of the
+guest's have the one mm of the host task. When system_server marked one app as
+not needed any more, that went for init as well, and whoever ends programs by
+this value (stage/memory.c) ended the phone.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index 8480745..b632dcd 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -1138,8 +1138,11 @@ static int __set_oom_adj(struct file *file, int oom_adj, bool legacy)
+ 	 * Make sure we will check other processes sharing the mm if this is
+ 	 * not vfrok which wants its own oom_score_adj.
+ 	 * pin the mm so it doesn't go away and get reused after task_unlock
++	 *
++	 * lkl: every process of the guest has the one mm of the kernel's host
++	 * task, and each keeps a value of its own.
+ 	 */
+-	if (!task->vfork_done) {
++	if (!IS_ENABLED(CONFIG_LKL) && !task->vfork_done) {
+ 		struct task_struct *p = find_lock_task_mm(task);
+ 
+ 		if (p) {

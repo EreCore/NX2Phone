@@ -1,0 +1,46 @@
+nx2: stacks that are memory from the start
+
+The same for threads that are not Java's: 183 of them took 180 MiB.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/libc/bionic/pthread_attr.cpp b/libc/bionic/pthread_attr.cpp
+--- a/libc/bionic/pthread_attr.cpp
++++ b/libc/bionic/pthread_attr.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include <inttypes.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <sys/resource.h>
+ #include <unistd.h>
+@@ -41,11 +42,28 @@
+ #include "private/bionic_defs.h"
+ #include "pthread_internal.h"
+ 
++// NX2Phone: a stack is memory from the start here, not page by page as it is used. For the programs
++// of the system the runtime says what a thread gets that asks for nothing special ("<KiB for
++// Java>,<KiB for native threads>"); the user's own apps get what they get on every phone. Looked at
++// once: later a thread may be changing the environment.
++static size_t default_stack_size() {
++  static size_t known;
++  size_t size = __atomic_load_n(&known, __ATOMIC_RELAXED);
++  if (size == 0) {
++    const char* sizes = getenv("NX2_STACKS");
++    const char* second = sizes == nullptr ? nullptr : strchr(sizes, ',');
++    const size_t kib = second == nullptr ? 0 : strtoul(second + 1, nullptr, 10);
++    size = kib >= 256 && kib < 1024 ? kib * 1024 - SIGNAL_STACK_SIZE_WITHOUT_GUARD : PTHREAD_STACK_SIZE_DEFAULT;
++    __atomic_store_n(&known, size, __ATOMIC_RELAXED);
++  }
++  return size;
++}
++
+ __BIONIC_WEAK_FOR_NATIVE_BRIDGE
+ int pthread_attr_init(pthread_attr_t* attr) {
+   attr->flags = 0;
+   attr->stack_base = nullptr;
+-  attr->stack_size = PTHREAD_STACK_SIZE_DEFAULT;
++  attr->stack_size = default_stack_size();
+   attr->guard_size = PTHREAD_GUARD_SIZE;
+   attr->sched_policy = SCHED_NORMAL;
+   attr->sched_priority = 0;

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later
+     Parts of apps that would only wake their app at every start. On the console each such start
+     costs four seconds of computing and 200 MiB, thirteen of them came one after the other as
+     soon as the start page was there, and meanwhile it could hardly be used. All of these do
+     nothing but set up jobs in the background: advertising, statistics, checks of locations and
+     of health data, SIM cards, satellites. Whatever a user sees stays, alarms of the clock and
+     reminders of the calendar too. Project maintainer: EreCore (Dean Schroeder) -->
+<config>
+    <component-override package="android.ext.services">
+        <component class="android.ext.services.common.AdServicesFilesCleanupBootCompleteReceiver" enabled="false"/>
+        <component class="android.ext.services.smsretriever.BootReceiver" enabled="false"/>
+        <component class="androidx.work.impl.background.systemalarm.RescheduleReceiver" enabled="false"/>
+        <component class="com.android.adservices.service.common.AdExtBootCompletedReceiver" enabled="false"/>
+        <component class="com.android.adservices.service.common.PackageChangedReceiver" enabled="false"/>
+        <!-- suggests answers and sorts notifications -->
+        <component class="android.ext.services.notification.Assistant" enabled="false"/>
+        <!-- asks the network's module whether it is well, to take back updates of it; there are none here -->
+        <component class="android.ext.services.watchdog.ExplicitHealthCheckServiceImpl" enabled="false"/>
+    </component-override>
+    <component-override package="com.android.healthconnect.controller">
+        <component class="com.android.healthconnect.controller.safetycenter.SafetySourceBroadcastReceiver" enabled="false"/>
+    </component-override>
+    <component-override package="com.android.permissioncontroller">
+        <component class="com.android.permissioncontroller.permission.service.LocationAccessCheck$SetupPeriodicBackgroundLocationAccessCheck" enabled="false"/>
+        <component class="com.android.permissioncontroller.privacysources.SetupPeriodicNotificationListenerCheck" enabled="false"/>
+        <component class="com.android.permissioncontroller.hibernation.HibernationBroadcastReceiver" enabled="false"/>
+        <component class="com.android.permissioncontroller.privacysources.SafetyCenterReceiver" enabled="false"/>
+        <component class="com.android.permissioncontroller.safetycenter.service.SafetyCenterBackgroundRefreshJobService$SetupSafetyCenterBackgroundRefreshReceiver" enabled="false"/>
+        <component class="com.android.permissioncontroller.permission.service.v34.SafetyLabelChangesJobService$Receiver" enabled="false"/>
+        <component class="com.android.permissioncontroller.privacysources.AccessibilityOnBootReceiver" enabled="false"/>
+        <component class="com.android.permissioncontroller.permission.service.PermissionStorageTimeChangeReceiver" enabled="false"/>
+    </component-override>
+    <component-override package="com.android.rkpdapp">
+        <component class="com.android.rkpdapp.BootReceiver" enabled="false"/>
+        <component class="androidx.work.impl.background.systemalarm.RescheduleReceiver" enabled="false"/>
+    </component-override>
+    <component-override package="org.lineageos.etar">
+        <component class="com.android.calendar.UpgradeReceiver" enabled="false"/>
+        <component class="androidx.work.impl.background.systemalarm.RescheduleReceiver" enabled="false"/>
+    </component-override>
+    <component-override package="com.android.documentsui">
+        <component class="com.android.documentsui.roots.BootReceiver" enabled="false"/>
+    </component-override>
+    <!-- for storage that is plugged in and out, there is none here -->
+    <component-override package="com.android.externalstorage">
+        <component class="com.android.externalstorage.MountReceiver" enabled="false"/>
+    </component-override>
+    <component-override package="com.android.photopicker">
+        <component class="com.android.photopicker.PhotopickerDeviceConfigReceiver" enabled="false"/>
+    </component-override>
+    <component-override package="com.android.packageinstaller">
+        <component class="com.android.packageinstaller.common.TemporaryFileManager" enabled="false"/>
+    </component-override>
+    <component-override package="com.android.shell">
+        <component class="com.android.shell.HeapDumpReceiver" enabled="false"/>
+    </component-override>
+    <component-override package="org.lineageos.lineageparts">
+        <component class="org.lineageos.lineageparts.BootReceiver" enabled="false"/>
+        <component class="org.lineageos.lineageparts.lineagestats.ReportingServiceManager" enabled="false"/>
+    </component-override>
+    <component-override package="com.android.settings">
+        <component class="com.android.settings.development.Enable16KBootReceiver" enabled="false"/>
+        <component class="com.android.settings.fuelgauge.batteryusage.BootBroadcastReceiver" enabled="false"/>
+        <component class="com.android.settings.fuelgauge.BatterySettingsMigrateChecker" enabled="false"/>
+        <component class="com.android.settings.dream.BootBroadcastReceiver" enabled="false"/>
+        <component class="com.android.settings.sim.receivers.SimCompleteBootReceiver" enabled="false"/>
+        <component class="com.android.settings.safetycenter.SafetySourceBroadcastReceiver" enabled="false"/>
+        <component class="com.android.settings.privatespace.PrivateSpaceBroadcastReceiver" enabled="false"/>
+        <component class="com.android.settings.shortcut.ShortcutsUpdateReceiver" enabled="false"/>
+        <component class="com.android.settings.safetycenter.IdentityCheckSafetySource" enabled="false"/>
+        <component class="com.android.settings.network.telephony.satellite.quicksettings.SatelliteTileStateReceiver" enabled="false"/>
+    </component-override>
+    <component-override package="com.android.storagemanager">
+        <component class="com.android.storagemanager.automatic.AutomaticStorageBroadcastReceiver" enabled="false"/>
+    </component-override>
+</config>

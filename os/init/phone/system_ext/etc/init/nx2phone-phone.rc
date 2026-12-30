@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Services that the phone starts without, so that the rest fits: the console's
+# loader has room for 4096 mapped images in all, and every program needs one for
+# each library and each part of its heap, a small service about 80.
+# Project maintainer: EreCore (Dean Schroeder)
+
+# statistics about the flash memory, bug reports, statistics about media
+service storaged /system/bin/true
+    override
+    user nobody
+    disabled
+    oneshot
+service incidentd /system/bin/true
+    override
+    user nobody
+    disabled
+    oneshot
+service mediametrics /system/bin/true
+    override
+    user nobody
+    disabled
+    oneshot
+# identity documents
+service credstore /system/bin/true
+    override
+    user nobody
+    disabled
+    oneshot
+# collects crash reports of programs; ours are in the log
+service tombstoned /system/bin/true
+    override
+    user nobody
+    disabled
+    oneshot
+
+# the list of programs once a minute: here the host's log has it (S5.STATE, S5.MEMORY)
+service nx2-state /system/bin/true
+    override
+    user nobody
+    disabled
+    oneshot
+
+# For ten minutes after the start Android ends no program that is only kept in case it is wanted
+# again (ActivityManagerConstants). Here each takes 200 MiB, so it does so at once.
+on property:sys.boot_completed=1
+    exec_background u:r:init:s0 root root -- /system/bin/cmd device_config put activity_manager no_kill_cached_processes_post_boot_completed_duration_millis 0
+
+# Most of what an app takes to start is reading: 100 to 400 MiB from a card with 51 MiB/s, and nothing went on while a
+# piece was awaited. With a MiB in advance a start is a tenth shorter. Not during the start of the phone: that has its
+# own reader, which knows the order (kernel/pack.c).
+on property:sys.boot_completed=1
+    write /sys/block/vda/queue/read_ahead_kb 1024
+    write /sys/block/vdb/queue/read_ahead_kb 1024
+
+# the user's own apps, from the folder "apps" on the card
+on property:sys.boot_completed=1
+    exec_background u:r:init:s0 shell shell -- /system/bin/sh /system_ext/bin/nx2-apps.sh
+
+# their code, once for each version of the system
+on property:sys.boot_completed=1
+    exec_background u:r:init:s0 root root -- /system/bin/sh /system_ext/bin/nx2-compile.sh
+
+# How the web view runs here (Chromium reads this file in every app that has a web page in it): JavaScript without code
+# made at run time, which the console does not allow, and canvases drawn by the processor: those of the GPU stay empty
+# (tests/webview). The renderer is a part of the app (dexpatch.py).
+on property:init.svc.zygote=running
+    write /data/local/tmp/webview-command-line "_ --js-flags=--jitless --disable-accelerated-2d-canvas"
+    chown shell shell /data/local/tmp/webview-command-line
+    chmod 0644 /data/local/tmp/webview-command-line
+
+# settings that no resource of the package has
+on property:init.svc.zygote=running
+    exec_background u:r:init:s0 root root -- /system/bin/sh /system_ext/bin/nx2-values.sh

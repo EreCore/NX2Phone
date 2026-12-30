@@ -1,0 +1,509 @@
+From ad66ea2464a6d2985c64105ef4b1e74bd62ef6bc Mon Sep 17 00:00:00 2001
+From: Anti-Gravity <agy@localhost>
+Date: Fri, 25 Dec 2026 19:27:00 +0100
+Subject: [PATCH 4/5] art: lazy PROT_NONE heap/card-table/LOS commit and CMS
+ fixes
+
+Eliminate upfront PROT_READ|PROT_WRITE commits of full virtual capacity so
+environments without demand-paged commit only allocate physical RAM on growth:
+- Heap / MallocSpace / RosAllocSpace / DlMallocSpace: reserve capacity with
+  PROT_NONE, commit starting_size via mprotect(RW), grow in MoreCore.
+- RosAlloc: only zero/madvise initial capacity_ in ctor; under
+  ART_USE_EXPLICIT_FAULT_CHECKS, transition released runs to PROT_NONE in
+  ReleasePageRange and back to PROT_READ|PROT_WRITE in AllocPages so
+  mprotect-backed decommit reclaims RAM.
+- FreeListSpace (LOS): reserve PROT_NONE, mprotect(RW) on Alloc, madvise +
+  mprotect(PROT_NONE) on Free.
+- CardTable: reserve 32 MiB PROT_NONE and commit active space ranges via
+  CardTable::CommitRange in Heap::AddSpace, MallocSpace::MoreCore, and
+  FreeListSpace::Alloc.
+- CMS fixes: avoid defaulting LowMemoryMode+CMS BackgroundGc to SemiSpace
+  (fatal CHECK_EQ mismatch), disable HomogeneousSpaceCompact backup space
+  and skip MarkCompact::GetUffdAndMinorFault() under explicit fault checks.
+---
+ runtime/gc/accounting/card_table.cc    | 30 ++++++++++++++++--
+ runtime/gc/accounting/card_table.h     |  7 ++++-
+ runtime/gc/allocator/rosalloc.cc       | 33 ++++++++++++++++++--
+ runtime/gc/heap.cc                     | 42 +++++++++++++++++++-------
+ runtime/gc/heap.h                      |  3 +-
+ runtime/gc/space/dlmalloc_space.cc     |  3 +-
+ runtime/gc/space/large_object_space.cc | 19 ++++++++++--
+ runtime/gc/space/malloc_space.cc       | 15 ++++-----
+ runtime/gc/space/rosalloc_space.cc     |  6 +++-
+ runtime/parsed_options.cc              | 16 ++++++++--
+ 10 files changed, 141 insertions(+), 33 deletions(-)
+
+diff --git a/runtime/gc/accounting/card_table.cc b/runtime/gc/accounting/card_table.cc
+index f247f56..61a155b 100644
+--- a/runtime/gc/accounting/card_table.cc
++++ b/runtime/gc/accounting/card_table.cc
+@@ -53,15 +53,18 @@ namespace accounting {
+  * byte is equal to `kCardDirty`. See CardTable::Create for details.
+  */
+ 
+-CardTable* CardTable::Create(const uint8_t* heap_begin, size_t heap_capacity) {
++CardTable* CardTable::Create(const uint8_t* heap_begin,
++                             size_t heap_capacity,
++                             bool lazy_commit) {
+   ScopedTrace trace(__PRETTY_FUNCTION__);
+   /* Set up the card table */
+   size_t capacity = heap_capacity / kCardSize;
+   /* Allocate an extra 256 bytes to allow fixed low-byte of base */
+   std::string error_msg;
++  int prot = lazy_commit ? PROT_NONE : (PROT_READ | PROT_WRITE);
+   MemMap mem_map = MemMap::MapAnonymous("card table",
+                                         capacity + 256,
+-                                        PROT_READ | PROT_WRITE,
++                                        prot,
+                                         /*low_4gb=*/ false,
+                                         &error_msg);
+   CHECK(mem_map.IsValid()) << "couldn't allocate card table: " << error_msg;
+@@ -95,6 +98,29 @@ CardTable::~CardTable() {
+   // Destroys MemMap via std::unique_ptr<>.
+ }
+ 
++void CardTable::CommitRange(const uint8_t* start, const uint8_t* end) {
++  if (start >= end) {
++    return;
++  }
++  uintptr_t card_start = RoundDown(reinterpret_cast<uintptr_t>(CardFromAddr(start)), gPageSize);
++  uintptr_t card_end = RoundUp(reinterpret_cast<uintptr_t>(CardFromAddr(end)), gPageSize);
++  uintptr_t map_begin = reinterpret_cast<uintptr_t>(mem_map_.Begin());
++  uintptr_t map_end = reinterpret_cast<uintptr_t>(mem_map_.End());
++  if (card_start < map_begin) {
++    card_start = map_begin;
++  }
++  if (card_end > map_end) {
++    card_end = map_end;
++  }
++  if (card_end > card_start) {
++    CheckedCall(mprotect,
++                "commit card table range",
++                reinterpret_cast<void*>(card_start),
++                card_end - card_start,
++                PROT_READ | PROT_WRITE);
++  }
++}
++
+ void CardTable::ClearCardTable() {
+   static_assert(kCardClean == 0, "kCardClean must be 0");
+   mem_map_.MadviseDontNeedAndZero();
+diff --git a/runtime/gc/accounting/card_table.h b/runtime/gc/accounting/card_table.h
+index 16e8f89..a85942b 100644
+--- a/runtime/gc/accounting/card_table.h
++++ b/runtime/gc/accounting/card_table.h
+@@ -64,9 +64,14 @@ class CardTable {
+   // in compaction phase to update the old-to-young references.
+   static constexpr uint8_t kCardAged2 = kCardAged - 1;
+ 
+-  static CardTable* Create(const uint8_t* heap_begin, size_t heap_capacity);
++  static CardTable* Create(const uint8_t* heap_begin,
++                           size_t heap_capacity,
++                           bool lazy_commit = false);
+   ~CardTable();
+ 
++  // Commit backing pages for card entries covering [start, end).
++  void CommitRange(const uint8_t* start, const uint8_t* end);
++
+   // Set the card associated with the given address to `kCardDirty`.
+   ALWAYS_INLINE void MarkCard(const void *addr) {
+     *CardFromAddr(addr) = kCardDirty;
+diff --git a/runtime/gc/allocator/rosalloc.cc b/runtime/gc/allocator/rosalloc.cc
+index 5445e78..a7c3d59 100644
+--- a/runtime/gc/allocator/rosalloc.cc
++++ b/runtime/gc/allocator/rosalloc.cc
+@@ -16,6 +16,8 @@
+ 
+ #include "rosalloc-inl.h"
+ 
++#include <sys/mman.h>
++
+ #include <list>
+ #include <map>
+ #include <sstream>
+@@ -68,11 +70,12 @@ RosAlloc::RosAlloc(void* base, size_t capacity, size_t max_capacity,
+   DCHECK_EQ(RoundUp(max_capacity, gPageSize), max_capacity);
+   CHECK_LE(capacity, max_capacity);
+   CHECK_ALIGNED_PARAM(page_release_size_threshold_, gPageSize);
+-  // Zero the memory explicitly (don't rely on that the mem map is zero-initialized).
++  // Zero and advise only the initially committed capacity_, leaving [capacity_, max_capacity_)
++  // uncommitted (PROT_NONE) until ArtRosAllocMoreCore expands the space.
+   if (!kMadviseZeroes) {
+-    memset(base_, 0, max_capacity);
++    memset(base_, 0, capacity_);
+   }
+-  CHECK_EQ(madvise(base_, max_capacity, MADV_DONTNEED), 0);
++  CHECK_EQ(madvise(base_, capacity_, MADV_DONTNEED), 0);
+   if (!initialized_) {
+     Initialize();
+   }
+@@ -151,6 +154,12 @@ void* RosAlloc::AllocPages(Thread* self, size_t num_pages, uint8_t page_map_type
+         FreePageRun* remainder =
+             reinterpret_cast<FreePageRun*>(reinterpret_cast<uint8_t*>(fpr) + req_byte_size);
+         if (kIsDebugBuild) {
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++          if (page_map_[ToPageMapIndex(remainder)] == kPageMapReleased) {
++            CHECK_EQ(mprotect(remainder, gPageSize, PROT_READ | PROT_WRITE), 0);
++            page_map_[ToPageMapIndex(remainder)] = kPageMapEmpty;
++          }
++#endif
+           remainder->magic_num_ = kMagicNumFree;
+         }
+         remainder->SetByteSize(this, fpr_byte_size - req_byte_size);
+@@ -268,9 +277,22 @@ void* RosAlloc::AllocPages(Thread* self, size_t num_pages, uint8_t page_map_type
+   if (LIKELY(res != nullptr)) {
+     // Update the page map.
+     size_t page_map_idx = ToPageMapIndex(res);
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++    bool has_released_pages = false;
++#endif
+     for (size_t i = 0; i < num_pages; i++) {
+       DCHECK(IsFreePage(page_map_idx + i));
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++      if (page_map_[page_map_idx + i] == kPageMapReleased) {
++        has_released_pages = true;
++      }
++#endif
++    }
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++    if (has_released_pages) {
++      CHECK_EQ(mprotect(res, req_byte_size, PROT_READ | PROT_WRITE), 0);
+     }
++#endif
+     switch (page_map_type) {
+     case kPageMapRun:
+       page_map_[page_map_idx] = kPageMapRun;
+@@ -2047,6 +2069,11 @@ size_t RosAlloc::ReleasePageRange(uint8_t* start, uint8_t* end) {
+     memset(start, 0, end - start);
+   }
+   CHECK_EQ(madvise(start, end - start, MADV_DONTNEED), 0);
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++  // Environments without demand-paged decommit (such as Switch 2 rt/mm) only reclaim
++  // physical pages when protection transitions to PROT_NONE.
++  CHECK_EQ(mprotect(start, end - start, PROT_NONE), 0);
++#endif
+   size_t pm_idx = ToPageMapIndex(start);
+   size_t reclaimed_bytes = 0;
+   // Calculate reclaimed bytes and upate page map.
+diff --git a/runtime/gc/heap.cc b/runtime/gc/heap.cc
+index 817eb14..271930c 100644
+--- a/runtime/gc/heap.cc
++++ b/runtime/gc/heap.cc
+@@ -452,7 +452,7 @@ Heap::Heap(size_t initial_size,
+   if (gUseUserfaultfd) {
+     CHECK_EQ(foreground_collector_type_, kCollectorTypeCMC);
+     CHECK_EQ(background_collector_type_, kCollectorTypeCMCBackground);
+-  } else {
++  } else if (!Runtime::kUseExplicitFaultChecks) {
+     // This ensures that userfaultfd syscall is done before any seccomp filter is installed.
+     // TODO(b/266731037): Remove this when we no longer need to collect metric on userfaultfd
+     // support.
+@@ -488,10 +488,15 @@ Heap::Heap(size_t initial_size,
+   live_bitmap_.reset(new accounting::HeapBitmap(this));
+   mark_bitmap_.reset(new accounting::HeapBitmap(this));
+ 
+-  // We don't have hspace compaction enabled with CC.
++  // We don't have hspace compaction enabled with CC, CMC, or explicit-fault-checks CMS
++  // (where committing a second full-capacity backup space is prohibited).
+   if (foreground_collector_type_ == kCollectorTypeCC
+-      || foreground_collector_type_ == kCollectorTypeCMC) {
++      || foreground_collector_type_ == kCollectorTypeCMC
++      || (Runtime::kUseExplicitFaultChecks && !IsMovingGc(foreground_collector_type_))) {
+     use_homogeneous_space_compaction_for_oom_ = false;
++    if (Runtime::kUseExplicitFaultChecks && !IsMovingGc(foreground_collector_type_)) {
++      background_collector_type_ = foreground_collector_type_;
++    }
+   }
+   bool support_homogeneous_space_compaction =
+       background_collector_type_ == gc::kCollectorTypeHomogeneousSpaceCompact ||
+@@ -595,10 +600,10 @@ Heap::Heap(size_t initial_size,
+     DCHECK_EQ(heap_reservation.IsValid(), !boot_image_spaces_.empty());
+     if (heap_reservation.IsValid()) {
+       non_moving_space_mem_map = heap_reservation.RemapAtEnd(
+-          heap_reservation.Begin(), space_name, PROT_READ | PROT_WRITE, &error_str);
++          heap_reservation.Begin(), space_name, PROT_NONE, &error_str);
+     } else {
+       non_moving_space_mem_map = MapAnonymousPreferredAddress(
+-          space_name, request_begin, non_moving_space_capacity, &error_str);
++          space_name, request_begin, non_moving_space_capacity, &error_str, PROT_NONE);
+     }
+     CHECK(non_moving_space_mem_map.IsValid()) << error_str;
+     DCHECK(!heap_reservation.IsValid());
+@@ -608,11 +613,13 @@ Heap::Heap(size_t initial_size,
+                         : kPreferredAllocSpaceBegin;
+   }
+   // Attempt to create 2 mem maps at or after the requested begin.
++  const int main_space_prot =
++      IsMovingGc(foreground_collector_type_) ? (PROT_READ | PROT_WRITE) : PROT_NONE;
+   if (foreground_collector_type_ != kCollectorTypeCC) {
+     ScopedTrace trace2("Create main mem map");
+     if (separate_non_moving_space || !is_zygote) {
+       main_mem_map_1 = MapAnonymousPreferredAddress(
+-          kMemMapSpaceName[0], request_begin, capacity_, &error_str);
++          kMemMapSpaceName[0], request_begin, capacity_, &error_str, main_space_prot);
+     } else {
+       // If no separate non-moving space and we are the zygote, the main space must come right after
+       // the image space to avoid a gap. This is required since we want the zygote space to be
+@@ -622,7 +629,7 @@ Heap::Heap(size_t initial_size,
+           kMemMapSpaceName[0],
+           request_begin,
+           capacity_,
+-          PROT_READ | PROT_WRITE,
++          main_space_prot,
+           /* low_4gb= */ true,
+           /* reuse= */ false,
+           heap_reservation.IsValid() ? &heap_reservation : nullptr,
+@@ -636,7 +643,7 @@ Heap::Heap(size_t initial_size,
+       foreground_collector_type_ == kCollectorTypeSS) {
+     ScopedTrace trace2("Create main mem map 2");
+     main_mem_map_2 = MapAnonymousPreferredAddress(
+-        kMemMapSpaceName[1], main_mem_map_1.End(), capacity_, &error_str);
++        kMemMapSpaceName[1], main_mem_map_1.End(), capacity_, &error_str, main_space_prot);
+     CHECK(main_mem_map_2.IsValid()) << error_str;
+   }
+ 
+@@ -763,8 +770,15 @@ Heap::Heap(size_t initial_size,
+   // reserved by the kernel.
+   static constexpr size_t kMinHeapAddress = 4 * KB;
+   card_table_.reset(accounting::CardTable::Create(reinterpret_cast<uint8_t*>(kMinHeapAddress),
+-                                                  4 * GB - kMinHeapAddress));
++                                                  4 * GB - kMinHeapAddress,
++                                                  Runtime::kUseExplicitFaultChecks));
+   CHECK(card_table_.get() != nullptr) << "Failed to create card table";
++  if (Runtime::kUseExplicitFaultChecks) {
++    for (space::ContinuousSpace* space : continuous_spaces_) {
++      const uint8_t* commit_end = space->IsMallocSpace() ? space->End() : space->Limit();
++      card_table_->CommitRange(space->Begin(), commit_end);
++    }
++  }
+   if (foreground_collector_type_ == kCollectorTypeCC && kUseTableLookupReadBarrier) {
+     rb_table_.reset(new accounting::ReadBarrierTable());
+     DCHECK(rb_table_->IsAllCleared());
+@@ -915,12 +929,13 @@ void Heap::CreateGarbageCollectors(bool measure_gc_performance) {
+ MemMap Heap::MapAnonymousPreferredAddress(const char* name,
+                                           uint8_t* request_begin,
+                                           size_t capacity,
+-                                          std::string* out_error_str) {
++                                          std::string* out_error_str,
++                                          int prot) {
+   while (true) {
+     MemMap map = MemMap::MapAnonymous(name,
+                                       request_begin,
+                                       capacity,
+-                                      PROT_READ | PROT_WRITE,
++                                      prot,
+                                       /*low_4gb=*/ true,
+                                       /*reuse=*/ false,
+                                       /*reservation=*/ nullptr,
+@@ -1226,6 +1241,11 @@ void Heap::AddSpace(space::Space* space) {
+       mark_bitmap_->AddContinuousSpaceBitmap(mark_bitmap);
+     }
+     continuous_spaces_.push_back(continuous_space);
++    if (Runtime::kUseExplicitFaultChecks && card_table_ != nullptr) {
++      const uint8_t* commit_end =
++          continuous_space->IsMallocSpace() ? continuous_space->End() : continuous_space->Limit();
++      card_table_->CommitRange(continuous_space->Begin(), commit_end);
++    }
+     // Ensure that spaces remain sorted in increasing order of start address.
+     std::sort(continuous_spaces_.begin(), continuous_spaces_.end(),
+               [](const space::ContinuousSpace* a, const space::ContinuousSpace* b) {
+diff --git a/runtime/gc/heap.h b/runtime/gc/heap.h
+index 29b1a02..d9d71c4 100644
+--- a/runtime/gc/heap.h
++++ b/runtime/gc/heap.h
+@@ -1059,7 +1059,8 @@ class Heap {
+   static MemMap MapAnonymousPreferredAddress(const char* name,
+                                              uint8_t* request_begin,
+                                              size_t capacity,
+-                                             std::string* out_error_str);
++                                             std::string* out_error_str,
++                                             int prot = PROT_READ | PROT_WRITE);
+ 
+   bool SupportHSpaceCompaction() const {
+     // Returns true if we can do hspace compaction
+diff --git a/runtime/gc/space/dlmalloc_space.cc b/runtime/gc/space/dlmalloc_space.cc
+index b45e482..71c7ca7 100644
+--- a/runtime/gc/space/dlmalloc_space.cc
++++ b/runtime/gc/space/dlmalloc_space.cc
+@@ -119,13 +119,14 @@ DlMallocSpace* DlMallocSpace::CreateFromMemMap(MemMap&& mem_map,
+                                                size_t capacity,
+                                                bool can_move_objects) {
+   DCHECK(mem_map.IsValid());
++  CheckedCall(mprotect, name.c_str(), mem_map.Begin(), starting_size, PROT_READ | PROT_WRITE);
+   void* mspace = CreateMspace(mem_map.Begin(), starting_size, initial_size);
+   if (mspace == nullptr) {
+     LOG(ERROR) << "Failed to initialize mspace for alloc space (" << name << ")";
+     return nullptr;
+   }
+ 
+-  // Protect memory beyond the starting size. morecore will add r/w permissions when necessory
++  // Ensure memory beyond the starting size is PROT_NONE.
+   uint8_t* end = mem_map.Begin() + starting_size;
+   if (capacity - starting_size > 0) {
+     CheckedCall(mprotect, name.c_str(), end, capacity - starting_size, PROT_NONE);
+diff --git a/runtime/gc/space/large_object_space.cc b/runtime/gc/space/large_object_space.cc
+index 001649e..9ffcd57 100644
+--- a/runtime/gc/space/large_object_space.cc
++++ b/runtime/gc/space/large_object_space.cc
+@@ -27,11 +27,13 @@
+ #include "base/mutex-inl.h"
+ #include "base/os.h"
+ #include "base/stl_util.h"
++#include "gc/accounting/card_table-inl.h"
+ #include "gc/accounting/heap_bitmap-inl.h"
+ #include "gc/accounting/space_bitmap-inl.h"
+ #include "gc/heap.h"
+ #include "mirror/object-readbarrier-inl.h"
+ #include "oat/image.h"
++#include "runtime.h"
+ #include "scoped_thread_state_change-inl.h"
+ #include "space-inl.h"
+ #include "thread-current-inl.h"
+@@ -373,10 +375,11 @@ FreeListSpace* FreeListSpace::Create(const std::string& name, size_t size, uint8
+   while (size > kMinHeapSize) {
+     // We don't pass error_msg string to ensure that we retain errno originating out
+     // of mmap(), if it fails.
++    int prot = Runtime::kUseExplicitFaultChecks ? PROT_NONE : (PROT_READ | PROT_WRITE);
+     MemMap mem_map = MemMap::MapAnonymous(name.c_str(),
+                                           hint_addr,
+                                           size,
+-                                          PROT_READ | PROT_WRITE,
++                                          prot,
+                                           /*low_4gb=*/true,
+                                           /*reuse=*/false,
+                                           /*reservation=*/nullptr,
+@@ -484,7 +487,11 @@ size_t FreeListSpace::Free(Thread* self, mirror::Object* obj) {
+ 
+   // madvise the pages without lock
+   madvise(obj, allocation_size, MADV_DONTNEED);
+-  if (kIsDebugBuild) {
++  if (Runtime::kUseExplicitFaultChecks) {
++    // Coalescing only accesses out-of-band allocation_info_map_, so PROT_NONE is safe
++    // and allows environments without demand-paged decommit to reclaim physical RAM.
++    CheckedCall(mprotect, __FUNCTION__, obj, allocation_size, PROT_NONE);
++  } else if (kIsDebugBuild) {
+     // Can't disallow reads since we use them to find next chunks during coalescing.
+     CheckedCall(mprotect, __FUNCTION__, obj, allocation_size, PROT_READ);
+   }
+@@ -598,9 +605,15 @@ mirror::Object* FreeListSpace::Alloc(Thread* self, size_t num_bytes, size_t* byt
+   mirror::Object* obj = reinterpret_cast<mirror::Object*>(GetAddressForAllocationInfo(new_info));
+   // We always put our object at the start of the free block, there cannot be another free block
+   // before it.
+-  if (kIsDebugBuild) {
++  if (kIsDebugBuild || Runtime::kUseExplicitFaultChecks) {
+     CheckedCall(mprotect, __FUNCTION__, obj, allocation_size, PROT_READ | PROT_WRITE);
+   }
++  if (Runtime::kUseExplicitFaultChecks && Runtime::Current() != nullptr &&
++      Runtime::Current()->GetHeap() != nullptr &&
++      Runtime::Current()->GetHeap()->GetCardTable() != nullptr) {
++    uint8_t* start = reinterpret_cast<uint8_t*>(obj);
++    Runtime::Current()->GetHeap()->GetCardTable()->CommitRange(start, start + allocation_size);
++  }
+   new_info->SetPrevFreeBytes(0);
+   new_info->SetByteSize(allocation_size, false);
+   return obj;
+diff --git a/runtime/gc/space/malloc_space.cc b/runtime/gc/space/malloc_space.cc
+index ca2991a..32a2c17 100644
+--- a/runtime/gc/space/malloc_space.cc
++++ b/runtime/gc/space/malloc_space.cc
+@@ -108,7 +108,7 @@ MemMap MallocSpace::CreateMemMap(const std::string& name,
+   std::string error_msg;
+   MemMap mem_map = MemMap::MapAnonymous(name.c_str(),
+                                         *capacity,
+-                                        PROT_READ | PROT_WRITE,
++                                        PROT_NONE,
+                                         /*low_4gb=*/ true,
+                                         &error_msg);
+   if (!mem_map.IsValid()) {
+@@ -158,6 +158,10 @@ void* MallocSpace::MoreCore(intptr_t increment) {
+       // by mspace_set_footprint_limit.
+       CHECK_LE(new_end, Begin() + Capacity());
+       CheckedCall(mprotect, GetName(), original_end, increment, PROT_READ | PROT_WRITE);
++      if (Runtime::Current() != nullptr && Runtime::Current()->GetHeap() != nullptr &&
++          Runtime::Current()->GetHeap()->GetCardTable() != nullptr) {
++        Runtime::Current()->GetHeap()->GetCardTable()->CommitRange(original_end, new_end);
++      }
+     } else {
+       // Should never be asked for negative footprint (ie before begin). Zero footprint is ok.
+       CHECK_GE(original_end + increment, Begin());
+@@ -207,18 +211,15 @@ ZygoteSpace* MallocSpace::CreateZygoteSpace(const char* alloc_space_name, bool l
+   VLOG(heap) << "Size " << GetMemMap()->Size();
+   VLOG(heap) << "GrowthLimit " << PrettySize(growth_limit);
+   VLOG(heap) << "Capacity " << PrettySize(capacity);
+-  // Remap the tail.
++  // Remap the tail without committing physical pages beyond starting_size_.
+   std::string error_msg;
+   MemMap mem_map = GetMemMap()->RemapAtEnd(
+-      End(), alloc_space_name, PROT_READ | PROT_WRITE, &error_msg);
++      End(), alloc_space_name, PROT_NONE, &error_msg);
+   CHECK(mem_map.IsValid()) << error_msg;
++  CheckedCall(mprotect, alloc_space_name, mem_map.Begin(), starting_size_, PROT_READ | PROT_WRITE);
+   void* allocator =
+       CreateAllocator(End(), starting_size_, initial_size_, capacity, low_memory_mode);
+-  // Protect memory beyond the initial size.
+   uint8_t* end = mem_map.Begin() + starting_size_;
+-  if (capacity > initial_size_) {
+-    CheckedCall(mprotect, alloc_space_name, end, capacity - initial_size_, PROT_NONE);
+-  }
+   *out_malloc_space = CreateInstance(std::move(mem_map),
+                                      alloc_space_name,
+                                      allocator,
+diff --git a/runtime/gc/space/rosalloc_space.cc b/runtime/gc/space/rosalloc_space.cc
+index 2639755..e819b7e 100644
+--- a/runtime/gc/space/rosalloc_space.cc
++++ b/runtime/gc/space/rosalloc_space.cc
+@@ -80,6 +80,10 @@ RosAllocSpace* RosAllocSpace::CreateFromMemMap(MemMap&& mem_map,
+ 
+   bool running_on_memory_tool = Runtime::Current()->IsRunningOnMemoryTool();
+ 
++  // Commit only the initial starting_size window before initializing RosAlloc;
++  // pages beyond starting_size remain PROT_NONE until MoreCore expands the space.
++  CheckedCall(mprotect, name.c_str(), mem_map.Begin(), starting_size, PROT_READ | PROT_WRITE);
++
+   allocator::RosAlloc* rosalloc = CreateRosAlloc(mem_map.Begin(),
+                                                  starting_size,
+                                                  initial_size,
+@@ -91,7 +95,7 @@ RosAllocSpace* RosAllocSpace::CreateFromMemMap(MemMap&& mem_map,
+     return nullptr;
+   }
+ 
+-  // Protect memory beyond the starting size. MoreCore will add r/w permissions when necessory
++  // Ensure memory beyond the starting size is PROT_NONE.
+   uint8_t* end = mem_map.Begin() + starting_size;
+   if (capacity - starting_size > 0) {
+     CheckedCall(mprotect, name.c_str(), end, capacity - starting_size, PROT_NONE);
+diff --git a/runtime/parsed_options.cc b/runtime/parsed_options.cc
+index cd3853c..f3630f6 100644
+--- a/runtime/parsed_options.cc
++++ b/runtime/parsed_options.cc
+@@ -739,14 +739,24 @@ bool ParsedOptions::DoParse(const RuntimeOptions& options,
+ 
+   {
+     // If not set, background collector type defaults to homogeneous compaction.
+-    // If not low memory mode, semispace otherwise.
++    // Under low memory mode, only switch to SemiSpace when the foreground collector
++    // is already a moving GC (otherwise Heap::Heap hits CHECK_EQ(IsMovingGc(fg), IsMovingGc(bg))).
++    // When explicit fault checks are enabled, avoid moving background collectors and
++    // homogeneous space compaction altogether so no second full-capacity space is committed.
+ 
++    gc::CollectorType foreground_collector_type = args.GetOrDefault(M::GcOption).collector_type_;
+     gc::CollectorType background_collector_type_ = args.GetOrDefault(M::BackgroundGc);
+     bool low_memory_mode_ = args.Exists(M::LowMemoryMode);
++    const bool fg_is_non_moving = (foreground_collector_type == gc::kCollectorTypeCMS ||
++                                   foreground_collector_type == gc::kCollectorTypeMS);
+ 
+     if (background_collector_type_ == gc::kCollectorTypeNone) {
+-      background_collector_type_ = low_memory_mode_ ?
+-          gc::kCollectorTypeSS : gc::kCollectorTypeHomogeneousSpaceCompact;
++      if ((Runtime::kUseExplicitFaultChecks || low_memory_mode_) && fg_is_non_moving) {
++        background_collector_type_ = foreground_collector_type;
++      } else {
++        background_collector_type_ = low_memory_mode_ ?
++            gc::kCollectorTypeSS : gc::kCollectorTypeHomogeneousSpaceCompact;
++      }
+     }
+ 
+     args.Set(M::BackgroundGc, BackgroundGcOption { background_collector_type_ });
+-- 
+2.56.1
+

@@ -1,0 +1,78 @@
+dma-heap: buffers that can be mapped without an MMU
+
+The decoders of the phone take their input and output from the system heap.
+
+diff --git a/drivers/dma-buf/dma-heap.c b/drivers/dma-buf/dma-heap.c
+index 0c628e4..581e9ff 100644
+--- a/drivers/dma-buf/dma-heap.c
++++ b/drivers/dma-buf/dma-heap.c
+@@ -10,6 +10,9 @@
+ #include <linux/device.h>
+ #include <linux/dma-buf.h>
+ #include <linux/dma-heap.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/shmem_fs.h>
+ #include <linux/err.h>
+ #include <linux/export.h>
+ #include <linux/list.h>
+@@ -104,6 +107,47 @@ static struct dma_buf *dma_heap_ioctl_allocate(struct file *file, void *data)
+ 	return dmabuf;
+ }
+ 
++#ifndef CONFIG_MMU
++/*
++ * NX2Phone: a buffer whose pages lie anywhere cannot be mapped without an MMU,
++ * and the user of a heap does nothing else with it than map it and hand it on.
++ * A file of ramfs, as memfd_create() gives it, has its pages in one piece once
++ * it gets its size, and everybody who maps it sees the same memory.
++ */
++static int dma_heap_ioctl_file(struct dma_heap_allocation_data *data,
++			       void __user *to, unsigned int size)
++{
++	size_t len = PAGE_ALIGN(data->len);
++	struct file *file;
++	int fd, err;
++
++	if (data->fd || !len || len < data->len ||
++	    data->fd_flags & ~DMA_HEAP_VALID_FD_FLAGS ||
++	    data->heap_flags & ~DMA_HEAP_VALID_HEAP_FLAGS)
++		return -EINVAL;
++
++	file = shmem_file_setup("dmabuf", 0, VM_NORESERVE);
++	if (IS_ERR(file))
++		return PTR_ERR(file);
++	file->f_mode |= FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE;
++	file->f_flags |= O_LARGEFILE;
++	err = vfs_truncate(&file->f_path, len);
++	fd = err ? err : get_unused_fd_flags(data->fd_flags);
++	if (fd < 0) {
++		fput(file);
++		return fd;
++	}
++	data->fd = fd;
++	if (copy_to_user(to, data, size)) {
++		put_unused_fd(fd);
++		fput(file);
++		return -EFAULT;
++	}
++	fd_install(fd, file);
++	return 0;
++}
++#endif
++
+ static unsigned int dma_heap_ioctl_cmds[] = {
+ 	DMA_HEAP_IOCTL_ALLOC,
+ };
+@@ -155,6 +199,11 @@ static long dma_heap_ioctl(struct file *file, unsigned int ucmd,
+ 
+ 	switch (kcmd) {
+ 	case DMA_HEAP_IOCTL_ALLOC:
++#ifndef CONFIG_MMU
++		ret = dma_heap_ioctl_file((void *)kdata, (void __user *)arg,
++					  out_size);
++		break;
++#endif
+ 		dmabuf = dma_heap_ioctl_allocate(file, kdata);
+ 
+ 		if (IS_ERR(dmabuf)) {

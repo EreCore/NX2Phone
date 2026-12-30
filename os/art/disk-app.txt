@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Disk selection for step 8 (app_process64, ZygoteInit, SystemServer probe).
+# Project maintainer: EreCore (Dean Schroeder)
+
+include disk-art.txt
+size 1024
+
+program /system/bin/app_process64
+
+# Framework JNI / NDK public libraries preloaded by libnativeloader, RuntimeInit, and SystemServer
+load libandroid.so libandroid_servers.so
+load libaaudio.so libamidi.so libcamera2ndk.so libjnigraphics.so
+load libOpenMAXAL.so libOpenSLES.so libRS.so libRSCacheDir.so libstdc++.so libwebviewchromium_plat_support.so
+
+# Framework resources, preloaded-classes, APEX BCP JARs/JNI, and SystemServer JARs
+file /apex/com.android.configinfrastructure/javalib/framework-configinfrastructure.jar
+file /apex/com.android.os.statsd/javalib/framework-statsd.jar
+file /apex/com.android.os.statsd/lib64/libstats_jni.so
+file /apex/com.android.sdkext/javalib/framework-sdkextensions.jar
+file /apex/com.android.tethering/javalib/framework-connectivity.jar
+file /apex/com.android.tethering/javalib/framework-connectivity-t.jar
+file /apex/com.android.tethering/javalib/framework-connectivity-b.jar
+file /apex/com.android.tethering/javalib/framework-tethering.jar
+file /apex/com.android.tethering/lib64/libframework-connectivity-tiramisu-jni.so
+file /apex/com.android.tethering/lib64/libframework-connectivity-jni.so
+file /system/framework/com.android.location.provider.jar
+file /system/framework/services.jar
+file /system/framework/org.lineageos.platform.jar
+file /system/framework/framework-res.apk
+file /system/framework/org.lineageos.platform-res.apk
+file /system/etc/preloaded-classes
+
+# Same optional/codec/graphics-driver dlopen names as tools/disk/selection/picture.txt
+missing android.hardware.graphics.composer3-V1-ndk.so  # libgraphicsenv optional driver list
+missing android.hardware.renderscript@1.0.so  # libgraphicsenv optional driver list
+missing android.hidl.memory@1.0-impl.so       # libgraphicsenv optional driver list
+missing libGLES_android.so                    # libEGL legacy software driver
+missing libRSCpuRef.so                        # libgraphicsenv optional driver list
+missing libRSDriver.so                        # libgraphicsenv optional driver list
+missing libbacktrace.so                       # libgraphicsenv optional driver list
+missing libbcinfo.so                          # libgraphicsenv optional driver list
+missing libblas.so                            # libgraphicsenv optional driver list
+missing libc2plugin_store.so                  # media codec2 plugin
+missing libcodec2_soft_*.so                   # media software codecs
+missing libcom.android.media.swcodec.apexcodecs.so # media software codecs
+missing libcompiler_rt.so                     # libgraphicsenv optional driver list
+missing libidmap2.so                          # overlay manager (system_server)
+missing libion.so                             # libgraphicsenv optional driver list
+missing libmediaformatshaper.so               # media recording
+missing libmediautils_delayed.so              # media watchdog
+missing libcom.android.npumanager.so          # optional NPU accelerator in libandroid.so
+missing libsndcardparser.so                   # optional audio mixer card parser in libtinyalsa.so
+missing libutilscallstack.so                  # libgraphicsenv optional driver list
+
+no32bit # runtime executes 64-bit ARM64 only

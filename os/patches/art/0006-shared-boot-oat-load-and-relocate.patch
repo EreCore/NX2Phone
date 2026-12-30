@@ -1,0 +1,470 @@
+diff --git a/runtime/oat/elf_file.cc b/runtime/oat/elf_file.cc
+--- a/runtime/oat/elf_file.cc
++++ b/runtime/oat/elf_file.cc
+@@ -22,6 +22,7 @@
+ #include <unistd.h>
+ 
+ #include <cstddef>
++#include <cstring>
+ #include <memory>
+ 
+ #include "android-base/stringprintf.h"
+@@ -31,11 +32,39 @@
+ #include "base/unix_file/fd_file.h"
+ #include "elf/elf_utils.h"
+ #include "elf_file_impl.h"
++#include "runtime.h"
+ 
+ namespace art HIDDEN {
+ 
+ using android::base::StringPrintf;
+ 
++static bool MemContains(const uint8_t* hay, size_t hay_len, const char* needle, size_t needle_len) {
++  if (needle_len == 0 || hay_len < needle_len) {
++    return false;
++  }
++  for (size_t i = 0; i + needle_len <= hay_len; ++i) {
++    if (hay[i] == static_cast<uint8_t>(needle[0]) && memcmp(hay + i, needle, needle_len) == 0) {
++      return true;
++    }
++  }
++  return false;
++}
++
++static bool HasSharedBootOatHeader(File* file, off_t start, size_t file_length) {
++  if (file == nullptr || file_length < 256u) {
++    return false;
++  }
++  const size_t n = std::min<size_t>(16384u, file_length);
++  std::vector<uint8_t> buf(n);
++  if (!file->PreadFully(buf.data(), n, start)) {
++    return false;
++  }
++  static constexpr char kOatMagic[] = "oat\n";
++  static constexpr char kSharedKey[] = "shared-boot-oat\0true";
++  return MemContains(buf.data(), n, kOatMagic, sizeof(kOatMagic) - 1) &&
++         MemContains(buf.data(), n, kSharedKey, sizeof(kSharedKey) - 1);
++}
++
+ template <typename ElfTypes>
+ ElfFileImpl<ElfTypes>* ElfFileImpl<ElfTypes>::Open(File* file,
+                                                    off_t start,
+@@ -627,6 +656,26 @@
+     }
+   }
+ 
++  bool use_shared_oat_load = false;
++  if (Runtime::kUseSharedBootOat && !low_4gb && reservation == nullptr) {
++    uint8_t* vaddr_begin = nullptr;
++    size_t vaddr_size = 0;
++    std::string probe_err;
++    if (GetLoadedAddressRange(&vaddr_begin, &vaddr_size, &probe_err) && vaddr_begin == nullptr) {
++      bool writable_file_data = false;
++      for (Elf_Word i = 0; i < GetProgramHeaderNum(); i++) {
++        Elf_Phdr* ph = GetProgramHeader(i);
++        if (ph->p_type == PT_LOAD && ph->p_filesz > 0u && (ph->p_flags & PF_W) != 0u) {
++          writable_file_data = true;
++          break;
++        }
++      }
++      if (!writable_file_data && HasSharedBootOatHeader(file_, start_, file_length_)) {
++        use_shared_oat_load = true;
++      }
++    }
++  }
++
+   bool reserved = false;
+   for (Elf_Word i = 0; i < GetProgramHeaderNum(); i++) {
+     Elf_Phdr* program_header = GetProgramHeader(i);
+@@ -658,21 +707,45 @@
+         DCHECK(!error_msg->empty());
+         return false;
+       }
+-      std::string reservation_name = "ElfFile reservation for " + file_location_;
+-      MemMap local_reservation =
+-          MemMap::MapAnonymous(reservation_name.c_str(),
+-                               (reservation != nullptr) ? reservation->Begin() : nullptr,
+-                               vaddr_size,
+-                               PROT_NONE,
+-                               low_4gb,
+-                               /*reuse=*/false,
+-                               reservation,
+-                               error_msg);
+-      if (!local_reservation.IsValid()) {
+-        *error_msg = StringPrintf("Failed to allocate %s: %s",
+-                                  reservation_name.c_str(),
+-                                  error_msg->c_str());
+-        return false;
++      MemMap local_reservation;
++      if (use_shared_oat_load) {
++        // Map the whole immutable boot.oat ELF span with a single non-fixed file mmap so
++        // runtimes with a single shared address space (NX2Phone) can share one image across
++        // processes without a per-process PROT_NONE reservation forcing distinct addresses.
++        local_reservation = MemMap::MapFileAtAddress(nullptr,
++                                                     vaddr_size,
++                                                     PROT_READ,
++                                                     MAP_PRIVATE,
++                                                     file_->Fd(),
++                                                     start_,
++                                                     /*low_4gb=*/false,
++                                                     file_location_.c_str(),
++                                                     /*reuse=*/false,
++                                                     /*reservation=*/nullptr,
++                                                     error_msg);
++        if (!local_reservation.IsValid()) {
++          *error_msg = StringPrintf("Failed to map shared ELF %s: %s",
++                                    file_location_.c_str(),
++                                    error_msg->c_str());
++          return false;
++        }
++      } else {
++        std::string reservation_name = "ElfFile reservation for " + file_location_;
++        local_reservation =
++            MemMap::MapAnonymous(reservation_name.c_str(),
++                                 (reservation != nullptr) ? reservation->Begin() : nullptr,
++                                 vaddr_size,
++                                 PROT_NONE,
++                                 low_4gb,
++                                 /*reuse=*/false,
++                                 reservation,
++                                 error_msg);
++        if (!local_reservation.IsValid()) {
++          *error_msg = StringPrintf("Failed to allocate %s: %s",
++                                    reservation_name.c_str(),
++                                    error_msg->c_str());
++          return false;
++        }
+       }
+       reserved = true;
+ 
+@@ -728,6 +801,11 @@
+       return false;
+     }
+     if (program_header->p_filesz != 0u) {
++      if (use_shared_oat_load && prot == PROT_READ &&
++          program_header->p_vaddr == program_header->p_offset) {
++        // Already covered read-only by the initial whole-span file mapping.
++        continue;
++      }
+       MemMap segment = MemMap::MapFileAtAddress(p_vaddr,
+                                                 program_header->p_filesz,
+                                                 prot,
+@@ -759,6 +837,11 @@
+       segments_.push_back(std::move(segment));
+     }
+     if (program_header->p_filesz < program_header->p_memsz) {
++      if (use_shared_oat_load && program_header->p_filesz == 0u) {
++        // SetupPrivateBss() allocates a per-process anonymous RW MemMap for shared boot.oat;
++        // do not map a writable .bss segment into the shared read-only/exec ELF image.
++        continue;
++      }
+       std::string name = StringPrintf("Zero-initialized segment %" PRIu64 " of ELF file %s",
+                                       static_cast<uint64_t>(i),
+                                       file_location_.c_str());
+diff --git a/runtime/oat/oat_file.cc b/runtime/oat/oat_file.cc
+--- a/runtime/oat/oat_file.cc
++++ b/runtime/oat/oat_file.cc
+@@ -2015,23 +2015,55 @@
+     return nullptr;
+   }
+ 
++  // For shared boot.oat, skip bionic dlopen (which reserves a private PROT_NONE region
++  // first and prevents cross-process ELF sharing in a single address space) and load
++  // directly through ElfOatFile's single non-fixed file mapping.
++  bool skip_dlopen = false;
++  if (Runtime::kUseSharedBootOat && executable && !low_4gb && reservation == nullptr) {
++    std::unique_ptr<File> probe(OS::OpenFileForReading(oat_filename.c_str()));
++    if (probe != nullptr) {
++      int64_t fsz = probe->GetLength();
++      size_t n = fsz > 0 ? std::min<size_t>(16384u, static_cast<size_t>(fsz)) : 0u;
++      std::vector<uint8_t> buf(n);
++      if (n >= 256u && probe->PreadFully(buf.data(), n, 0) &&
++          buf[0] == 0x7f && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F') {
++        auto has_seq = [&](const char* s, size_t slen) {
++          for (size_t i = 0; i + slen <= n; ++i) {
++            if (buf[i] == static_cast<uint8_t>(s[0]) && memcmp(buf.data() + i, s, slen) == 0) {
++              return true;
++            }
++          }
++          return false;
++        };
++        static constexpr char kOatMagic[] = "oat\n";
++        static constexpr char kSharedKey[] = "shared-boot-oat\0true";
++        if (has_seq(kOatMagic, sizeof(kOatMagic) - 1) &&
++            has_seq(kSharedKey, sizeof(kSharedKey) - 1)) {
++          skip_dlopen = true;
++        }
++      }
++    }
++  }
++
+   // Try dlopen first, as it is required for native debuggability. This will fail fast if dlopen is
+   // disabled.
+-  OatFile* with_dlopen = OatFileBase::OpenOatFile<DlOpenOatFile>(zip_fd,
+-                                                                 vdex_filename,
+-                                                                 oat_filename,
+-                                                                 oat_location,
+-                                                                 executable,
+-                                                                 low_4gb,
+-                                                                 dex_filenames,
+-                                                                 dex_files,
+-                                                                 reservation,
+-                                                                 error_msg);
+-  if (with_dlopen != nullptr) {
+-    return with_dlopen;
+-  }
+-  if (kPrintDlOpenErrorMessage) {
+-    LOG(ERROR) << "Failed to dlopen: " << oat_filename << " with error " << *error_msg;
++  if (!skip_dlopen) {
++    OatFile* with_dlopen = OatFileBase::OpenOatFile<DlOpenOatFile>(zip_fd,
++                                                                   vdex_filename,
++                                                                   oat_filename,
++                                                                   oat_location,
++                                                                   executable,
++                                                                   low_4gb,
++                                                                   dex_filenames,
++                                                                   dex_files,
++                                                                   reservation,
++                                                                   error_msg);
++    if (with_dlopen != nullptr) {
++      return with_dlopen;
++    }
++    if (kPrintDlOpenErrorMessage) {
++      LOG(ERROR) << "Failed to dlopen: " << oat_filename << " with error " << *error_msg;
++    }
+   }
+   // If we aren't trying to execute, we just use our own ElfFile loader for a couple reasons:
+   //
+diff --git a/runtime/gc/space/image_space.h b/runtime/gc/space/image_space.h
+--- a/runtime/gc/space/image_space.h
++++ b/runtime/gc/space/image_space.h
+@@ -17,6 +17,8 @@
+ #ifndef ART_RUNTIME_GC_SPACE_IMAGE_SPACE_H_
+ #define ART_RUNTIME_GC_SPACE_IMAGE_SPACE_H_
+ 
++#include <unordered_map>
++
+ #include "android-base/unique_fd.h"
+ #include "base/array_ref.h"
+ #include "gc/accounting/space_bitmap.h"
+@@ -358,15 +360,13 @@
+                     ArrayRef<File> boot_class_path_image_files,
+                     ArrayRef<File> boot_class_path_vdex_files,
+                     ArrayRef<File> boot_class_path_oat_files,
+-                    const std::string* apex_versions)
+-        : image_locations_(image_locations),
+-          boot_class_path_(boot_class_path),
+-          boot_class_path_locations_(boot_class_path_locations),
+-          boot_class_path_files_(boot_class_path_files),
+-          boot_class_path_image_files_(boot_class_path_image_files),
+-          boot_class_path_vdex_files_(boot_class_path_vdex_files),
+-          boot_class_path_oat_files_(boot_class_path_oat_files),
+-          apex_versions_(*apex_versions) {}
++                    const std::string* apex_versions);
++
++    ~BootImageLayout();
++
++    void SetOpenOatExecutable(bool executable) { open_oat_executable_ = executable; }
++
++    std::unique_ptr<OatFile> TakeValidatedOatFile(const std::string& oat_filename) const;
+ 
+     std::string GetPrimaryImageLocation();
+ 
+@@ -477,6 +477,8 @@
+     size_t total_component_count_ = 0u;
+     size_t total_reservation_size_ = 0u;
+     const std::string& apex_versions_;
++    bool open_oat_executable_ = false;
++    mutable std::unordered_map<std::string, std::unique_ptr<OatFile>> validated_oat_files_;
+   };
+ 
+  protected:
+diff --git a/runtime/gc/space/image_space.cc b/runtime/gc/space/image_space.cc
+--- a/runtime/gc/space/image_space.cc
++++ b/runtime/gc/space/image_space.cc
+@@ -1558,6 +1558,37 @@
+   return true;
+ }
+ 
++ImageSpace::BootImageLayout::BootImageLayout(
++    ArrayRef<const std::string> image_locations,
++    ArrayRef<const std::string> boot_class_path,
++    ArrayRef<const std::string> boot_class_path_locations,
++    ArrayRef<File> boot_class_path_files,
++    ArrayRef<File> boot_class_path_image_files,
++    ArrayRef<File> boot_class_path_vdex_files,
++    ArrayRef<File> boot_class_path_oat_files,
++    const std::string* apex_versions)
++    : image_locations_(image_locations),
++      boot_class_path_(boot_class_path),
++      boot_class_path_locations_(boot_class_path_locations),
++      boot_class_path_files_(boot_class_path_files),
++      boot_class_path_image_files_(boot_class_path_image_files),
++      boot_class_path_vdex_files_(boot_class_path_vdex_files),
++      boot_class_path_oat_files_(boot_class_path_oat_files),
++      apex_versions_(*apex_versions) {}
++
++ImageSpace::BootImageLayout::~BootImageLayout() = default;
++
++std::unique_ptr<OatFile> ImageSpace::BootImageLayout::TakeValidatedOatFile(
++    const std::string& oat_filename) const {
++  auto it = validated_oat_files_.find(oat_filename);
++  if (it == validated_oat_files_.end()) {
++    return nullptr;
++  }
++  std::unique_ptr<OatFile> res = std::move(it->second);
++  validated_oat_files_.erase(it);
++  return res;
++}
++
+ std::string ImageSpace::BootImageLayout::GetPrimaryImageLocation() {
+   DCHECK(!image_locations_.empty());
+   std::string location = image_locations_[0];
+@@ -1850,13 +1881,14 @@
+   // validation, and will not go into the `ImageSpace`.
+   std::unique_ptr<OatFile> oat_file;
+   DCHECK_EQ(oat_fd >= 0, vdex_fd >= 0);
++  const bool open_executable = Runtime::kUseSharedBootOat ? open_oat_executable_ : false;
+   if (oat_fd >= 0) {
+     oat_file.reset(OatFile::Open(
+         /*zip_fd=*/ -1,
+         vdex_fd,
+         oat_fd,
+         oat_location,
+-        /*executable=*/ false,
++        open_executable,
+         /*low_4gb=*/ false,
+         dex_filenames,
+         dex_files,
+@@ -1867,7 +1899,7 @@
+         /*zip_fd=*/ -1,
+         oat_filename,
+         oat_location,
+-        /*executable=*/ false,
++        open_executable,
+         /*low_4gb=*/ false,
+         dex_filenames,
+         dex_files,
+@@ -1885,6 +1917,9 @@
+           *oat_file, error_msg, dex_filenames, dex_files, apex_versions_)) {
+     return false;
+   }
++  if (Runtime::kUseSharedBootOat && open_executable) {
++    validated_oat_files_[oat_filename] = std::move(oat_file);
++  }
+   return true;
+ }
+ 
+@@ -2391,7 +2426,8 @@
+       uint8_t* old_reservation_begin = image_reservation.Begin();
+       size_t old_reservation_size = image_reservation.Size();
+       DCHECK_LE(chunk.reservation_size, old_reservation_size);
+-      if (!LoadComponents(chunk,
++      if (!LoadComponents(layout,
++                          chunk,
+                           validate_oat_file,
+                           max_image_space_dependencies,
+                           logger,
+@@ -2599,7 +2635,8 @@
+                         error_msg);
+   }
+ 
+-  bool OpenOatFile(ImageSpace* space,
++  bool OpenOatFile(const BootImageLayout& layout,
++                   ImageSpace* space,
+                    android::base::unique_fd vdex_fd,
+                    android::base::unique_fd oat_fd,
+                    ArrayRef<const std::string> dex_filenames,
+@@ -2621,9 +2658,12 @@
+       std::string oat_filename =
+           ImageHeader::GetOatLocationFromImageLocation(space->GetImageFilename());
+ 
++      if (Runtime::kUseSharedBootOat && executable_) {
++        oat_file = layout.TakeValidatedOatFile(oat_filename);
++      }
+       MemMap* oat_reservation = Runtime::kUseSharedBootOat ? nullptr : image_reservation;
+       DCHECK_EQ(vdex_fd.get() != -1, oat_fd.get() != -1);
+-      if (vdex_fd.get() == -1) {
++      if (oat_file == nullptr && vdex_fd.get() == -1) {
+         oat_file.reset(OatFile::Open(/*zip_fd=*/-1,
+                                      oat_filename,
+                                      oat_filename,
+@@ -2633,7 +2673,7 @@
+                                      dex_files,
+                                      oat_reservation,
+                                      error_msg));
+-      } else {
++      } else if (oat_file == nullptr) {
+         oat_file.reset(OatFile::Open(/*zip_fd=*/-1,
+                                      vdex_fd.get(),
+                                      oat_fd.get(),
+@@ -2775,7 +2815,8 @@
+     return true;
+   }
+ 
+-  bool LoadComponents(const BootImageLayout::ImageChunk& chunk,
++  bool LoadComponents(const BootImageLayout& layout,
++                      const BootImageLayout::ImageChunk& chunk,
+                       bool validate_oat_file,
+                       size_t max_image_space_dependencies,
+                       TimingLogger* logger,
+@@ -2929,7 +2970,8 @@
+         }
+       }
+ 
+-      if (!OpenOatFile(space,
++      if (!OpenOatFile(layout,
++                       space,
+                        std::move(vdex_fd),
+                        std::move(oat_fd),
+                        boot_class_path_.SubArray(/*pos=*/pos, bcp_chunk_size),
+@@ -2952,14 +2994,31 @@
+                                 /*out*/std::string* error_msg) {
+     DCHECK_ALIGNED(reservation_size, kElfSegmentAlignment);
+     DCHECK_ALIGNED(addr, kElfSegmentAlignment);
+-    return MemMap::MapAnonymous("Boot image reservation",
+-                                addr,
+-                                reservation_size,
+-                                PROT_NONE,
+-                                /*low_4gb=*/ true,
+-                                /*reuse=*/ false,
+-                                /*reservation=*/ nullptr,
+-                                error_msg);
++    MemMap map = MemMap::MapAnonymous("Boot image reservation",
++                                      addr,
++                                      reservation_size,
++                                      PROT_NONE,
++                                      /*low_4gb=*/ true,
++                                      /*reuse=*/ false,
++                                      /*reservation=*/ nullptr,
++                                      error_msg);
++    if (!map.IsValid() && Runtime::kUseSharedBootOat && relocate_) {
++      // In a single shared 4 GiB address space, a second concurrent Java process collides
++      // with the first near ART_BASE_ADDRESS; relocate boot.art to any aligned low-4GiB slot.
++      std::string fallback_err;
++      map = MemMap::MapAnonymousAligned("Boot image reservation",
++                                        reservation_size,
++                                        PROT_NONE,
++                                        /*low_4gb=*/ true,
++                                        kElfSegmentAlignment,
++                                        &fallback_err);
++      if (map.IsValid()) {
++        error_msg->clear();
++      } else {
++        *error_msg += "; low-4GiB fallback failed: " + fallback_err;
++      }
++    }
++    return map;
+   }
+ 
+   bool RemapExtraReservation(size_t extra_reservation_size,
+@@ -3031,6 +3090,9 @@
+                          boot_class_path_vdex_files_,
+                          boot_class_path_oat_files_,
+                          apex_versions_);
++  if (Runtime::kUseSharedBootOat) {
++    layout.SetOpenOatExecutable(executable_);
++  }
+   if (!layout.LoadFromSystem(image_isa_, allow_in_memory_compilation, error_msg)) {
+     return false;
+   }

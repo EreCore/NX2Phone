@@ -1,0 +1,26 @@
+# Project maintainer: EreCore (Dean Schroeder)
+# nx2plog: the log itself, without any dependency. nx2diag: the interface that
+# the parts from NX2PC use, on top of it.
+if(NX2P_TARGET STREQUAL "switch2")
+  add_library(nx2plog STATIC src/nx2p_log.c src/nx2p_fmt.c src/nx2flight.c src/nx2p_plat_horizon.c)
+else()
+  add_library(nx2plog STATIC src/nx2p_log.c src/nx2p_fmt.c src/nx2flight.c src/nx2p_plat_posix.c)
+endif()
+target_include_directories(nx2plog PUBLIC include src ../common)
+find_package(Threads REQUIRED)
+target_link_libraries(nx2plog PUBLIC Threads::Threads)
+
+add_library(nx2diag STATIC src/nx2diag_bridge.c src/nx2diag_sanitize.c src/nx2prof.c)
+target_link_libraries(nx2diag PUBLIC nx2plog)
+
+if(NOT NX2P_TARGET STREQUAL "switch2")
+  add_executable(test_log tests/test_log.c)
+  target_link_libraries(test_log nx2plog)
+  add_executable(test_flight tests/test_flight.c)
+  target_link_libraries(test_flight nx2plog)
+  add_test(NAME log_flight COMMAND test_flight ${CMAKE_CURRENT_BINARY_DIR}/scratch-flight)
+  foreach(part format order gather kill crash failures early box stall)
+    add_test(NAME log_${part} COMMAND test_log ${CMAKE_CURRENT_BINARY_DIR}/scratch-log-${part} ${part})
+    set_tests_properties(log_${part} PROPERTIES TIMEOUT 120)
+  endforeach()
+endif()

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later
+     How fast is translated code? See Speed.java.
+     Project maintainer: EreCore (Dean Schroeder) -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="nx2phone.speed" android:versionCode="1" android:versionName="1">
+	<uses-sdk android:minSdkVersion="35" android:targetSdkVersion="37"/>
+	<application android:label="NX2 Speed" android:appCategory="game">
+		<activity android:name=".Speed" android:exported="true"/>
+	</application>
+</manifest>

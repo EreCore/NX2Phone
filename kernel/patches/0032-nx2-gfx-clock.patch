@@ -1,0 +1,49 @@
+nx2: times of the screen are those of this kernel
+
+The refresh carried the host's clock, which on the console is hours ahead of
+CLOCK_MONOTONIC here, and the time a program wants its picture at went to the
+host as it was. SurfaceFlinger never found a rhythm. Found by Anti-Gravity in
+the console's flight recorder (WP46).
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/arch/lkl/drivers/nx2gfx.c b/arch/lkl/drivers/nx2gfx.c
+index f857fba..f5c2714 100644
+--- a/arch/lkl/drivers/nx2gfx.c
++++ b/arch/lkl/drivers/nx2gfx.c
+@@ -557,6 +557,13 @@ static int nx2gfx_frame_fence(struct nx2gfx_dev *dev, u64 frame)
+ 	return fd;
+ }
+ 
++/* The host measures with its own clock, which has run since the machine was
++ * switched on; programs compare with CLOCK_MONOTONIC of this kernel. */
++static u64 nx2gfx_host_ahead(void)
++{
++	return (u64)lkl_ops->time() - ktime_get_ns();
++}
++
+ static irqreturn_t nx2gfx_irq_handler(int irq, void *data)
+ {
+ 	struct nx2gfx_dev *dev = data;
+@@ -586,8 +593,11 @@ static irqreturn_t nx2gfx_irq_handler(int irq, void *data)
+ 	}
+ 	lkl_ops->mutex_unlock(dev->vsync_lock);
+ 
+-	for (i = 0; i < n_ev; i++)
++	for (i = 0; i < n_ev; i++) {
++		if (batch[i].type == NX2P_EV_VSYNC)
++			batch[i].ns -= nx2gfx_host_ahead();
+ 		nx2gfx_deliver_event(dev, &batch[i]);
++	}
+ 	nx2gfx_signal_frames(dev);
+ 
+ 	return IRQ_HANDLED;
+@@ -1118,7 +1128,8 @@ static long nx2gfx_ioctl_present(unsigned long arg)
+ 	memset(&req, 0, sizeof(req));
+ 	req.op = NX2GFX_OP_PRESENT;
+ 	req.u.pres.id = buf->id;
+-	req.u.pres.expected_ns = pres.expected_ns;
++	req.u.pres.expected_ns = pres.expected_ns ?
++		pres.expected_ns + nx2gfx_host_ahead() : 0;
+ 
+ 	rc = nx2gfx_submit_host_req(&g_nx2gfx, &req);
+ 	fput(buf_file);

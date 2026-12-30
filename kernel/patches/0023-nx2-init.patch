@@ -1,0 +1,279 @@
+nx2: what the phone system's init asks of the kernel
+
+- execve gives a program the credentials Linux would: capabilities of the file
+  and the ambient set, securebits, the security module's domain transition,
+  AT_SECURE. init sets only the inheritable part before it starts a service
+  and leaves the rest to this step.
+- Processes may live in namespaces of their own (init is process 1 in one):
+  the runtime asks for both numbers of a task, the one it keeps its books by
+  and the one the program sees.
+- setcon() works: LKL's guests all looked like threads of one program.
+- vm.mmap_rnd_bits can be set and read back. init ends the start without it.
+
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/arch/lkl/include/asm/unistd.h b/arch/lkl/include/asm/unistd.h
+index 872ee92..6a15391 100644
+--- a/arch/lkl/include/asm/unistd.h
++++ b/arch/lkl/include/asm/unistd.h
+@@ -10,6 +10,8 @@ __SYSCALL(__NR_nx2_dev_map, sys_nx2_dev_map)
+ __SYSCALL(__NR_nx2_zap_threads, sys_nx2_zap_threads)
+ __SYSCALL(__NR_nx2_exec_threads, sys_nx2_exec_threads)
+ __SYSCALL(__NR_nx2_dev_unmap, sys_nx2_dev_unmap)
++__SYSCALL(__NR_nx2_ids, sys_nx2_ids)
++__SYSCALL(__NR_nx2_global_pid, sys_nx2_global_pid)
+ 
+ #define __SC_ASCII(t, a) #t "," #a
+ 
+diff --git a/arch/lkl/include/uapi/asm/unistd.h b/arch/lkl/include/uapi/asm/unistd.h
+index 022b867..d96fd47 100644
+--- a/arch/lkl/include/uapi/asm/unistd.h
++++ b/arch/lkl/include/uapi/asm/unistd.h
+@@ -25,3 +25,5 @@
+ #define __NR_nx2_zap_threads		(__NR_arch_specific_syscall + 8)
+ #define __NR_nx2_exec_threads		(__NR_arch_specific_syscall + 9)
+ #define __NR_nx2_dev_unmap		(__NR_arch_specific_syscall + 10)
++#define __NR_nx2_ids			(__NR_arch_specific_syscall + 11)
++#define __NR_nx2_global_pid		(__NR_arch_specific_syscall + 12)
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 0be3a88..51a64ca 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -1,3 +1,7 @@
++#include <linux/binfmts.h>
++#include <linux/security.h>
++#include <linux/sched/signal.h>
++#include <linux/posix-timers.h>
+ #include <linux/fdtable.h>
+ #include <linux/pid_namespace.h>
+ #include <linux/file.h>
+@@ -14,6 +18,7 @@
+ #include <linux/net.h>
+ #include <linux/task_work.h>
+ #include <linux/syscalls.h>
++#include <linux/sysctl.h>
+ #include <linux/kthread.h>
+ #include <linux/platform_device.h>
+ #include <asm/host_ops.h>
+@@ -36,6 +41,8 @@ static asmlinkage long sys_nx2_dev_map(unsigned int fd, unsigned long len,
+ static asmlinkage long sys_nx2_zap_threads(int exit_code);
+ static asmlinkage long sys_nx2_exec_threads(void);
+ static asmlinkage long sys_nx2_dev_unmap(unsigned long addr, unsigned long len);
++static asmlinkage long sys_nx2_ids(int __user *out);
++static asmlinkage long sys_nx2_global_pid(int vpid);
+ int lkl_task_clone_from(int parent_pid, unsigned long flags);
+ int lkl_task_exit(int code, int group);
+ 
+@@ -316,41 +323,80 @@ SYSCALL_DEFINE0(new_thread_group_leader)
+  * shared), then the host thread that will run the guest code adopts it.
+  */
+ /* What execve does to a task apart from its memory (which the runtime owns):
+- * set-id rights of the program file, descriptors marked close-on-exec,
+- * caught signals back to their default, the task's name. */
++ * new credentials as Linux computes them - set-id and capabilities of the
++ * program file, the ambient set, securebits, the security module's domain
++ * transition - then descriptors marked close-on-exec, caught signals back to
++ * their default, timers, the task's name.
++ * init sets only the permitted, inheritable and ambient capabilities of a
++ * service before its execve (system/core/init/capabilities.cpp,
++ * SetCapsForExec) and relies on this step for the effective ones. */
++static int nx2_exec_creds(struct file *file, const char *name)
++{
++	struct linux_binprm bprm = {
++		.file = file, .executable = file, .filename = name, .interp = name,
++	};
++	struct inode *inode = file_inode(file);
++	umode_t mode = READ_ONCE(inode->i_mode);
++	int ret;
++
++	if (mutex_lock_interruptible(&current->signal->cred_guard_mutex))
++		return -ERESTARTNOINTR;
++	bprm.cred = prepare_exec_creds();
++	if (!bprm.cred) {
++		mutex_unlock(&current->signal->cred_guard_mutex);
++		return -ENOMEM;
++	}
++	if (task_no_new_privs(current))
++		bprm.unsafe |= LSM_UNSAFE_NO_NEW_PRIVS;
++	ret = security_bprm_creds_for_exec(&bprm);
++	if (ret)
++		goto fail;
++	/* fs/exec.c bprm_fill_uid() */
++	if (mnt_may_suid(file->f_path.mnt) && !task_no_new_privs(current)) {
++		if (mode & S_ISUID)
++			bprm.cred->euid = inode->i_uid;
++		if ((mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP))
++			bprm.cred->egid = inode->i_gid;
++	}
++	ret = security_bprm_creds_from_file(&bprm, file);
++	if (ret)
++		goto fail;
++	bprm.cred->suid = bprm.cred->fsuid = bprm.cred->euid;
++	bprm.cred->sgid = bprm.cred->fsgid = bprm.cred->egid;
++	if (bprm.secureexec)
++		current->pdeath_signal = 0;
++	security_bprm_committing_creds(&bprm);
++	commit_creds(bprm.cred);
++	security_bprm_committed_creds(&bprm);
++	mutex_unlock(&current->signal->cred_guard_mutex);
++	return bprm.secureexec;
++fail:
++	abort_creds(bprm.cred);
++	mutex_unlock(&current->signal->cred_guard_mutex);
++	return ret;
++}
++
++/* 0, or 1 when the program must not trust its environment (AT_SECURE) */
+ SYSCALL_DEFINE2(nx2_exec, int, fd, const char __user *, comm)
+ {
+ 	struct file *f = fget(fd);
+-	char name[TASK_COMM_LEN];
+-	long ret = 0;
++	char name[TASK_COMM_LEN] = "";
++	long ret;
+ 
+ 	if (!f)
+ 		return -EBADF;
+-	if (!(f->f_path.mnt->mnt_flags & MNT_NOSUID) && !task_no_new_privs(current)) {
+-		struct inode *inode = file_inode(f);
+-		umode_t mode = inode->i_mode;
+-
+-		if ((mode & S_ISUID) || (mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP)) {
+-			struct cred *new = prepare_creds();
+-
+-			if (!new) {
+-				fput(f);
+-				return -ENOMEM;
+-			}
+-			if (mode & S_ISUID)
+-				new->suid = new->euid = new->fsuid = inode->i_uid;
+-			if ((mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP))
+-				new->sgid = new->egid = new->fsgid = inode->i_gid;
+-			commit_creds(new);
+-		}
+-	}
++	if (comm && strncpy_from_user(name, comm, sizeof(name)) > 0)
++		name[sizeof(name) - 1] = 0;
++	ret = nx2_exec_creds(f, name);
+ 	fput(f);
++	if (ret < 0)
++		return ret;
+ 	do_close_on_exec(current->files);
++	exit_itimers(current);
++	flush_itimer_signals();
+ 	flush_signal_handlers(current, 0);
+-	if (comm && strncpy_from_user(name, comm, sizeof(name)) > 0) {
+-		name[sizeof(name) - 1] = 0;
++	if (name[0])
+ 		set_task_comm(current, name);
+-	}
+ 	return ret;
+ }
+ 
+@@ -510,11 +556,15 @@ SYSCALL_DEFINE0(nx2_flags_addr)
+  * actions; thread: shared - and runs it from now on. Like new_host_task(),
+  * the clone is made while the parent is current and the new task is
+  * switched to at once, so the scheduler never sees it without a host
+- * thread. Returns the new task's pid. */
++ * thread. Returns the new task's pid. * parent_pid is the parent's number in the first pid namespace, as nx2_ids
++ * gives it. Returned is the new task's number as the parent sees it, which is
++ * what clone() has to answer; its other numbers come from nx2_ids. */
+ int lkl_task_clone_from(int parent_pid, unsigned long flags)
+ {
+ 	const unsigned long allowed = CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+-		CLONE_THREAD | CLONE_SYSVSEM | CLONE_PARENT | CSIGNAL;
++		CLONE_THREAD | CLONE_SYSVSEM | CLONE_PARENT | CSIGNAL |
++		CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC |
++		CLONE_NEWPID | CLONE_NEWNET;
+ 	struct task_struct *parent, *task;
+ 	pid_t pid;
+ 	int ret;
+@@ -538,7 +588,7 @@ int lkl_task_clone_from(int parent_pid, unsigned long flags)
+ 		return pid;
+ 	}
+ 	rcu_read_lock();
+-	task = find_task_by_pid_ns(pid, &init_pid_ns);
++	task = find_task_by_vpid(pid);   /* current is still the parent */
+ 	rcu_read_unlock();
+ 	host_task_id++;
+ 	lkl_ops->tls_set(task_key, task);
+@@ -547,6 +597,32 @@ int lkl_task_clone_from(int parent_pid, unsigned long flags)
+ 	return pid;
+ }
+ 
++/* The numbers of the calling task: in the first pid namespace (thread,
++ * process), by which the runtime keeps its books, and in its own, which are
++ * the ones the program sees. */
++SYSCALL_DEFINE1(nx2_ids, int __user *, out)
++{
++	int ids[4] = { task_pid_nr(current), task_tgid_nr(current),
++		       task_pid_vnr(current), task_tgid_vnr(current) };
++
++	return copy_to_user(out, ids, sizeof(ids)) ? -EFAULT : 0;
++}
++
++/* A number as the calling task sees it -> the number in the first pid
++ * namespace, or -ESRCH. */
++SYSCALL_DEFINE1(nx2_global_pid, int, vpid)
++{
++	struct task_struct *task;
++	long nr = -ESRCH;
++
++	rcu_read_lock();
++	task = find_task_by_vpid(vpid);
++	if (task)
++		nr = task_pid_nr(task);
++	rcu_read_unlock();
++	return nr;
++}
++
+ static int nx2_exit_code, nx2_exit_group;
+ 
+ static void nx2_exit_task(void)
+@@ -577,3 +653,29 @@ int lkl_task_exit(int code, int group)
+ 	lkl_ops->jmp_buf_set(&ti->sched_jb, nx2_exit_task);
+ 	return 0;
+ }
++
++/* vm.mmap_rnd_bits, which kernels without an MMU do not have. The phone
++ * system's init sets it to the highest value that can be read back and ends
++ * the start when none can (system/core/init/security.cpp). Where programs lie
++ * is decided by the runtime outside of the kernel, inside what the host's own
++ * randomization gives it: the value is kept, and changes nothing there. */
++static int nx2_rnd_bits = 24;
++static const int nx2_rnd_bits_min = 24, nx2_rnd_bits_max = 33;
++static const struct ctl_table nx2_vm_table[] = {
++	{
++		.procname = "mmap_rnd_bits",
++		.data = &nx2_rnd_bits,
++		.maxlen = sizeof(nx2_rnd_bits),
++		.mode = 0600,
++		.proc_handler = proc_dointvec_minmax,
++		.extra1 = (void *)&nx2_rnd_bits_min,
++		.extra2 = (void *)&nx2_rnd_bits_max,
++	},
++};
++
++static int __init nx2_vm_sysctls(void)
++{
++	register_sysctl_init("vm", nx2_vm_table);
++	return 0;
++}
++late_initcall(nx2_vm_sysctls);
+diff --git a/lib/is_single_threaded.c b/lib/is_single_threaded.c
+index 8c98b20..cca622d 100644
+--- a/lib/is_single_threaded.c
++++ b/lib/is_single_threaded.c
+@@ -22,6 +22,12 @@ bool current_is_single_threaded(void)
+ 	if (atomic_read(&task->signal->live) != 1)
+ 		return false;
+ 
++	/* LKL's guest programs keep their memory outside of the kernel: here all
++	 * of them look as if they shared one mm. Their threads are the kernel's,
++	 * so the count above is the whole answer. */
++	if (IS_ENABLED(CONFIG_LKL))
++		return true;
++
+ 	if (atomic_read(&mm->mm_users) == 1)
+ 		return true;
+ 

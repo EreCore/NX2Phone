@@ -1,0 +1,60 @@
+nx2: a frozen cgroup holds its programs
+
+The runtime delivers signals itself and never comes through get_signal(), where
+a task waits while its cgroup is frozen. So every call of a frozen program came
+back with -ERESTART..., the runtime started it again a few times and then gave
+that number to the program. Android freezes an app before it ends it.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index df649e2..a95a126 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -407,6 +407,7 @@ SYSCALL_DEFINE2(nx2_exec, int, fd, const char __user *, comm)
+  * layout: handler, flags, mask). Ignored signals are dropped; SA_RESETHAND
+  * is applied. Returns the signal number, or 0 when none is pending. */
+ void nx2_signal_stop(int signr);   /* kernel/signal.c */
++void nx2_signal_freeze(void);
+ 
+ SYSCALL_DEFINE2(nx2_signal_dequeue, struct siginfo __user *, uinfo, struct sigaction __user *, uact)
+ {
+@@ -416,6 +417,7 @@ SYSCALL_DEFINE2(nx2_signal_dequeue, struct siginfo __user *, uinfo, struct sigac
+ 	int sig;
+ 
+ 	for (;;) {
++		nx2_signal_freeze();
+ 		spin_lock_irq(&current->sighand->siglock);
+ 		sig = dequeue_signal(&current->blocked, &info, &type);
+ 		if (!sig) {
+diff --git a/kernel/signal.c b/kernel/signal.c
+index 6d280fb..9f779b9 100644
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -2897,6 +2897,27 @@ void nx2_signal_stop(int signr)
+ 	if (!do_signal_stop(signr))
+ 		spin_unlock_irq(&current->sighand->siglock);
+ }
++
++/* And a frozen cgroup holds the task here until it thaws, again as get_signal()
++ * does; whoever is to die goes on at once. Without this a frozen program got
++ * -ERESTART... from each of its calls and went on with it. */
++void nx2_signal_freeze(void)
++{
++	for (;;) {
++		bool dies;
++
++		spin_lock_irq(&current->sighand->siglock);
++		dies = fatal_signal_pending(current) || (current->signal->flags & SIGNAL_GROUP_EXIT);
++		if ((current->jobctl & JOBCTL_TRAP_FREEZE) && !dies) {
++			do_freezer_trap();	/* gives the lock back */
++			continue;
++		}
++		spin_unlock_irq(&current->sighand->siglock);
++		if (!cgroup_task_frozen(current))
++			return;
++		cgroup_leave_frozen(dies);
++	}
++}
+ #endif
+ 
+ bool get_signal(struct ksignal *ksig)

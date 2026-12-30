@@ -1,0 +1,240 @@
+Subject: [PATCH] scudo: small regions wherever there is room
+
+NX2Phone: bionic's allocator reserves 256 MiB of addresses for each of its 33
+sizes and takes memory at the start of each region. On the console memory at an
+address that the program chose needs a mapping of its own, of which there are
+4096 for all processes, and each process took 20 of them (9 MiB) before it had
+done anything. With SizeClassAllocator32 the regions have 128 KiB and lie where
+the runtime puts them. Pages are not given back one by one, there is no MMU
+that could; blocks above 33 KiB are mapped one by one and go back at once.
+
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/config/custom_scudo_config.h b/config/custom_scudo_config.h
+index 0cf0851..b832b33 100644
+--- a/config/custom_scudo_config.h
++++ b/config/custom_scudo_config.h
+@@ -159,45 +159,36 @@ struct AndroidNormalConfig {
+   using TSDRegistryT = TSDRegistrySharedT<A, 8U, 2U>; // Shared, max 8 TSDs.
+ #endif
+ 
++  // NX2Phone: SizeClassAllocator64 keeps 256 MiB of addresses for each of its
++  // 33 sizes and takes memory at the start of each. Memory at an address of the
++  // program's choice is what the console has least of: 4096 pieces for all
++  // processes, and each process took 20 for this, with 9 MiB. Here the regions
++  // are small and lie wherever there is room.
+   struct Primary {
+     using SizeClassMap = AndroidNormalSizeClassMap;
+-#if SCUDO_CAN_USE_PRIMARY64
+-    static const uptr RegionSizeLog = 28U;
+-    typedef u32 CompactPtrT;
+-    static const uptr CompactPtrScale = SCUDO_MIN_ALIGNMENT_LOG;
+-    static const uptr GroupSizeLog = 20U;
+-    static const bool EnableRandomOffset = true;
+-    static const uptr MapSizeIncrement = 1UL << 18;
+-#else
+-    static const uptr RegionSizeLog = 18U;
+-    static const uptr GroupSizeLog = 18U;
++    static const uptr RegionSizeLog = 17U;
++    static const uptr GroupSizeLog = 17U;
+     typedef uptr CompactPtrT;
+-#endif
+     static const s32 MinReleaseToOsIntervalMs = -1;
+-    static const s32 MaxReleaseToOsIntervalMs = 1000;
+-    static const s32 DefaultReleaseToOsIntervalMs = 1000;
++    static const s32 MaxReleaseToOsIntervalMs = -1;
++    static const s32 DefaultReleaseToOsIntervalMs = -1;
+   };
+-#if SCUDO_CAN_USE_PRIMARY64
+-  template <typename Config> using PrimaryT = SizeClassAllocator64<Config>;
+-#else
+   template <typename Config> using PrimaryT = SizeClassAllocator32<Config>;
+-#endif
+ 
++  // A block that is kept for the next request is memory nobody else can have,
++  // so only a few small ones are.
+   struct Secondary {
+     struct Cache {
+-      static const u32 EntriesArraySize = 256U;
++      static const u32 EntriesArraySize = 8U;
+       static const u32 QuarantineSize = 0U;
+-      static const u32 DefaultMaxEntriesCount = 32U;
+-      static const uptr DefaultMaxEntrySize = 2UL << 20;
++      static const u32 DefaultMaxEntriesCount = 8U;
++      static const uptr DefaultMaxEntrySize = 1UL << 17;
+       static const s32 MinReleaseToOsIntervalMs = -1;
+-      static const s32 MaxReleaseToOsIntervalMs = 1000;
+-      static const s32 DefaultReleaseToOsIntervalMs = 0;
++      static const s32 MaxReleaseToOsIntervalMs = -1;
++      static const s32 DefaultReleaseToOsIntervalMs = -1;
+     };
+     template <typename Config> using CacheT = MapAllocatorCache<Config>;
+-#if !defined(__LP64__)
+-    // Do not use guard pages on 32 bit due to limited VA space.
+     static const bool EnableGuardPages = false;
+-#endif
+   };
+ 
+   template <typename Config> using SecondaryT = MapAllocator<Config>;
+diff --git a/standalone/bytemap.h b/standalone/bytemap.h
+index 248e096..8143745 100644
+--- a/standalone/bytemap.h
++++ b/standalone/bytemap.h
+@@ -38,6 +38,76 @@ private:
+   u8 Map[Size] = {};
+ };
+ 
++// NX2Phone: the same for 64-bit addresses, where one byte for each region there
++// could be would take a gigabyte. A process has few of them, so they are in a
++// hash table: region index and value in one word, open addressing.
++template <uptr Size> class HashedByteMap {
++public:
++  void init() { Capacity = FirstCapacity; }
++
++  void unmapTestOnly() {
++    if (Big)
++      unmap(Big, Capacity * sizeof(u64));
++    Big = nullptr;
++    Count = 0;
++    Capacity = FirstCapacity;
++    memset(First, 0, sizeof(First));
++  }
++
++  void set(uptr Index, u8 Value) {
++    DCHECK_LT(Index, Size);
++    DCHECK_NE(Value, 0U);
++    if (2 * (Count + 1) > Capacity) {
++      const u64 *Old = table();
++      const uptr OldCapacity = Capacity;
++      u64 *New = reinterpret_cast<u64 *>(
++          map(nullptr, 2 * OldCapacity * sizeof(u64), "scudo:bytemap"));
++      for (uptr I = 0; I < OldCapacity; I++)
++        if (Old[I])
++          insert(New, 2 * OldCapacity, Old[I]);
++      if (Big)
++        unmap(Big, OldCapacity * sizeof(u64));
++      Big = New;
++      Capacity = 2 * OldCapacity;
++    }
++    insert(table(), Capacity, (static_cast<u64>(Index) << 8) | Value);
++    Count++;
++  }
++
++  u8 operator[](uptr Index) {
++    DCHECK_LT(Index, Size);
++    const u64 *Table = table();
++    for (uptr I = slot(Index, Capacity); Table[I]; I = (I + 1) & (Capacity - 1))
++      if (Table[I] >> 8 == Index)
++        return static_cast<u8>(Table[I]);
++    return 0;
++  }
++
++  void disable() {}
++  void enable() {}
++
++private:
++  static constexpr uptr FirstCapacity = 256;
++
++  static uptr slot(uptr Index, uptr Capacity) {
++    return static_cast<uptr>((static_cast<u64>(Index) * 0x9E3779B97F4A7C15ULL) >> 32) &
++           (Capacity - 1);
++  }
++  static void insert(u64 *Table, uptr Capacity, u64 Entry) {
++    uptr I = slot(static_cast<uptr>(Entry >> 8), Capacity);
++    while (Table[I])
++      I = (I + 1) & (Capacity - 1);
++    Table[I] = Entry;
++  }
++  u64 *table() { return Big ? Big : First; }
++
++  // all zero before init(): this object is part of the allocator in .bss
++  u64 First[FirstCapacity] = {};
++  u64 *Big = nullptr;
++  uptr Capacity = 0;
++  uptr Count = 0;
++};
++
+ } // namespace scudo
+ 
+ #endif // SCUDO_BYTEMAP_H_
+diff --git a/standalone/primary32.h b/standalone/primary32.h
+index 037fa3d..c7c6626 100644
+--- a/standalone/primary32.h
++++ b/standalone/primary32.h
+@@ -75,7 +75,11 @@ public:
+                : SizeClassMap::getSizeByClassId(ClassId);
+   }
+ 
+-  static bool canAllocate(uptr Size) { return Size <= SizeClassMap::MaxSize; }
++  // NX2Phone: at least three blocks have to fit into a region, larger ones are
++  // mapped one by one.
++  static bool canAllocate(uptr Size) {
++    return Size <= MaxPrimarySize;
++  }
+ 
+   void init(s32 ReleaseToOsInterval) NO_THREAD_SAFETY_ANALYSIS;
+ 
+@@ -148,7 +152,14 @@ private:
+   static const uptr NumRegions = SCUDO_MMAP_RANGE_SIZE >>
+                                  Config::getRegionSizeLog();
+   static const u32 MaxNumBatches = SCUDO_ANDROID ? 4U : 8U;
++#if SCUDO_WORDSIZE == 64U
++  typedef HashedByteMap<NumRegions> ByteMap;
++#else
+   typedef FlatByteMap<NumRegions> ByteMap;
++#endif
++  static const uptr MaxPrimarySize =
++      SizeClassMap::MaxSize * 3 <= RegionSize ? SizeClassMap::MaxSize : 0x8210U;
++  static_assert(MaxPrimarySize * 3 <= RegionSize || SCUDO_WORDSIZE == 32U, "");
+ 
+   struct ReleaseToOsInfo {
+     uptr BytesInFreeListAtLastCheckpoint;
+@@ -229,9 +240,10 @@ private:
+   atomic_s32 ReleaseToOsIntervalMs = {};
+   // Unless several threads request regions simultaneously from different size
+   // classes, the stash rarely contains more than 1 entry.
+-  static constexpr uptr MaxStashedRegions = 4;
++  static constexpr uptr MaxStashedRegions = 8;
+   HybridMutex RegionsStashMutex;
+   uptr NumberOfStashedRegions GUARDED_BY(RegionsStashMutex) = 0;
++  uptr NumberOfMappings GUARDED_BY(RegionsStashMutex) = 0;
+   uptr RegionsStash[MaxStashedRegions] GUARDED_BY(RegionsStashMutex) = {};
+ };
+ 
+@@ -562,6 +574,25 @@ uptr SizeClassAllocator32<Config>::allocateRegion(SizeClassInfo *Sci,
+ 
+ template <typename Config>
+ uptr SizeClassAllocator32<Config>::allocateRegionSlow() {
++  // NX2Phone: the runtime puts memory at a multiple of its size. So a region
++  // is one request without anything to cut off, and a program that has many
++  // already gets several at once: they stay one piece in the runtime's lists.
++  {
++    ScopedLock L(RegionsStashMutex);
++    if (NumberOfStashedRegions > 0)
++      return RegionsStash[--NumberOfStashedRegions];
++    const uptr Several = NumberOfMappings < 32 ? 1 : MaxStashedRegions;
++    uptr Base = reinterpret_cast<uptr>(
++        map(nullptr, Several * RegionSize, "scudo:primary", MAP_ALLOWNOMEM));
++    if (Base && isAligned(Base, RegionSize)) {
++      NumberOfMappings++;
++      for (uptr I = Several; I > 1; I--)
++        RegionsStash[NumberOfStashedRegions++] = Base + (I - 1) * RegionSize;
++      return Base;
++    }
++    if (Base)
++      unmap(reinterpret_cast<void *>(Base), Several * RegionSize);
++  }
+   uptr MapSize = 2 * RegionSize;
+   const uptr MapBase = reinterpret_cast<uptr>(
+       map(nullptr, MapSize, "scudo:primary", MAP_ALLOWNOMEM));
+@@ -1068,6 +1099,10 @@ uptr SizeClassAllocator32<Config>::releaseToOSMaybe(SizeClassInfo *Sci,
+                                                     uptr ClassId,
+                                                     ReleaseToOS ReleaseType)
+     REQUIRES(Sci->Mutex) {
++  // NX2Phone: there is no MMU that could take single pages out of a region and
++  // give them to somebody else. Looking for them would only cost time.
++  if (Config::getMaxReleaseToOsIntervalMs() < 0)
++    return 0;
+   const uptr BlockSize = getSizeByClassId(ClassId);
+ 
+   DCHECK_GE(Sci->FreeListInfo.PoppedBlocks, Sci->FreeListInfo.PushedBlocks);

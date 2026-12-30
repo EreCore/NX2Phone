@@ -1,0 +1,421 @@
+From 7e6a029d72fc3a168868ab3acdeb6025f5710744 Mon Sep 17 00:00:00 2001
+From: Anti-Gravity <agy@localhost>
+Date: Fri, 25 Dec 2026 14:45:32 +0100
+Subject: [PATCH 1/5] art: add ART_USE_EXPLICIT_FAULT_CHECKS build flag and OAT
+ header guard
+
+Add build-time toggle ART_USE_EXPLICIT_FAULT_CHECKS (-DART_USE_EXPLICIT_FAULT_CHECKS=1
+in both cflags and asflags) and dex2oat --explicit-fault-checks flag to disable
+signal-based implicit null, stack overflow, and suspend checks.
+
+Record explicit-fault-checks in the deterministic OatHeader key-value store and
+reject mismatched OAT/boot/app images in ImageSpace, OatFileAssistant, and
+ClassLinker so code compiled with and without implicit fault checks cannot mix.
+---
+ build/art.go                        |  5 ++++
+ compiler/driver/compiler_options.cc |  4 +++
+ compiler/driver/compiler_options.h  |  4 +++
+ dex2oat/dex2oat.cc                  | 44 ++++++++++++++++++-----------
+ dex2oat/dex2oat_options.cc          |  4 +++
+ dex2oat/dex2oat_options.def         |  1 +
+ dex2oat/linker/image_test.h         |  2 ++
+ runtime/class_linker.cc             |  4 +++
+ runtime/gc/space/image_space.cc     | 17 +++++++++++
+ runtime/oat/oat.cc                  |  2 ++
+ runtime/oat/oat.h                   |  7 +++--
+ runtime/oat/oat_file.cc             |  2 ++
+ runtime/oat/oat_file_assistant.cc   |  5 ++++
+ runtime/runtime.cc                  | 39 +++++++++++++------------
+ runtime/runtime.h                   | 10 +++++++
+ runtime/runtime_image.cc            |  3 ++
+ 16 files changed, 116 insertions(+), 37 deletions(-)
+
+diff --git a/build/art.go b/build/art.go
+index 828387b..758e09b 100644
+--- a/build/art.go
++++ b/build/art.go
+@@ -62,6 +62,11 @@ func globalFlags(ctx android.LoadHookContext) ([]string, []string) {
+ 		gcType = "MS"
+ 	}
+ 
++	if ctx.Config().IsEnvTrue("ART_USE_EXPLICIT_FAULT_CHECKS") {
++		cflags = append(cflags, "-DART_USE_EXPLICIT_FAULT_CHECKS=1")
++		asflags = append(asflags, "-DART_USE_EXPLICIT_FAULT_CHECKS=1")
++	}
++
+ 	cflags = append(cflags, "-DART_DEFAULT_GC_TYPE_IS_"+gcType)
+ 
+ 	if ctx.Config().IsEnvTrue("ART_HEAP_POISONING") {
+diff --git a/compiler/driver/compiler_options.cc b/compiler/driver/compiler_options.cc
+index cab3bc0..4c6795a 100644
+--- a/compiler/driver/compiler_options.cc
++++ b/compiler/driver/compiler_options.cc
+@@ -62,7 +62,11 @@ CompilerOptions::CompilerOptions()
+       generate_mini_debug_info_(kDefaultGenerateMiniDebugInfo),
+       generate_build_id_(false),
+       implicit_null_checks_(false),
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++      implicit_so_checks_(false),
++#else
+       implicit_so_checks_(true),
++#endif
+       implicit_suspend_checks_(false),
+       compile_pic_(false),
+       dump_timings_(false),
+diff --git a/compiler/driver/compiler_options.h b/compiler/driver/compiler_options.h
+index c40722e..ea77430 100644
+--- a/compiler/driver/compiler_options.h
++++ b/compiler/driver/compiler_options.h
+@@ -260,6 +260,10 @@ class CompilerOptions final {
+     return implicit_suspend_checks_;
+   }
+ 
++  bool HasExplicitFaultChecks() const {
++    return !implicit_null_checks_ && !implicit_so_checks_ && !implicit_suspend_checks_;
++  }
++
+   bool IsGeneratingImage() const {
+     return IsBootImage() || IsBootImageExtension() || IsAppImage();
+   }
+diff --git a/dex2oat/dex2oat.cc b/dex2oat/dex2oat.cc
+index 16e9c66..b79703b 100644
+--- a/dex2oat/dex2oat.cc
++++ b/dex2oat/dex2oat.cc
+@@ -847,23 +847,29 @@ class Dex2Oat final {
+     }
+ 
+     // Checks are all explicit until we know the architecture.
+-    // Set the compilation target's implicit checks options.
+-    switch (compiler_options_->GetInstructionSet()) {
+-      case InstructionSet::kArm64:
+-        compiler_options_->implicit_suspend_checks_ = true;
+-        FALLTHROUGH_INTENDED;
+-      case InstructionSet::kArm:
+-      case InstructionSet::kThumb2:
+-      case InstructionSet::kRiscv64:
+-      case InstructionSet::kX86:
+-      case InstructionSet::kX86_64:
+-        compiler_options_->implicit_null_checks_ = true;
+-        compiler_options_->implicit_so_checks_ = true;
+-        break;
+-
+-      default:
+-        // Defaults are correct.
+-        break;
++    // Set the compilation target's implicit checks options unless explicit fault checks are enabled.
++    if (explicit_fault_checks_) {
++      compiler_options_->implicit_null_checks_ = false;
++      compiler_options_->implicit_so_checks_ = false;
++      compiler_options_->implicit_suspend_checks_ = false;
++    } else {
++      switch (compiler_options_->GetInstructionSet()) {
++        case InstructionSet::kArm64:
++          compiler_options_->implicit_suspend_checks_ = true;
++          FALLTHROUGH_INTENDED;
++        case InstructionSet::kArm:
++        case InstructionSet::kThumb2:
++        case InstructionSet::kRiscv64:
++        case InstructionSet::kX86:
++        case InstructionSet::kX86_64:
++          compiler_options_->implicit_null_checks_ = true;
++          compiler_options_->implicit_so_checks_ = true;
++          break;
++
++        default:
++          // Defaults are correct.
++          break;
++      }
+     }
+ 
+ #ifdef ART_USE_RESTRICTED_MODE
+@@ -980,6 +986,8 @@ class Dex2Oat final {
+     }
+     key_value_store_->Put(OatHeader::kEnableProfileCodeKey,
+                           compiler_options_->enable_profile_code_);
++    key_value_store_->Put(OatHeader::kExplicitFaultChecksKey,
++                          compiler_options_->HasExplicitFaultChecks());
+     if (invocation_file_.get() != -1) {
+       std::ostringstream oss;
+       for (int i = 0; i < argc; ++i) {
+@@ -1235,6 +1243,7 @@ class Dex2Oat final {
+ 
+     PaletteShouldReportDex2oatCompilation(&should_report_dex2oat_compilation_);
+     AssignTrueIfExists(args, M::ForcePaletteCompilationHooks, &should_report_dex2oat_compilation_);
++    AssignTrueIfExists(args, M::ExplicitFaultChecks, &explicit_fault_checks_);
+ 
+     ProcessOptions(parser_options.get());
+   }
+@@ -3021,6 +3030,7 @@ class Dex2Oat final {
+   std::string android_root_;
+   std::string no_inline_from_string_;
+   bool force_allow_oj_inlines_ = false;
++  bool explicit_fault_checks_ = Runtime::kUseExplicitFaultChecks;
+ 
+   std::vector<std::unique_ptr<linker::ElfWriter>> elf_writers_;
+   std::vector<std::unique_ptr<linker::OatWriter>> oat_writers_;
+diff --git a/dex2oat/dex2oat_options.cc b/dex2oat/dex2oat_options.cc
+index 635961e..da4e741 100644
+--- a/dex2oat/dex2oat_options.cc
++++ b/dex2oat/dex2oat_options.cc
+@@ -452,6 +452,10 @@ Parser CreateDex2oatArgumentParser() {
+       .Define("--force-palette-compilation-hooks")
+           .WithHelp("Force PaletteNotify{Start,End}Dex2oatCompilation calls.")
+           .IntoKey(M::ForcePaletteCompilationHooks)
++      .Define("--explicit-fault-checks")
++          .WithHelp("Emit explicit null, stack overflow, and suspend checks instead of "
++                    "signal-based implicit checks.")
++          .IntoKey(M::ExplicitFaultChecks)
+       .Ignore({
+         "--comments=_",
+         "--cache-info-fd=_",  // Handled in mark_compact.cc.
+diff --git a/dex2oat/dex2oat_options.def b/dex2oat/dex2oat_options.def
+index 10c4ecc..712f76f 100644
+--- a/dex2oat/dex2oat_options.def
++++ b/dex2oat/dex2oat_options.def
+@@ -102,6 +102,7 @@ DEX2OAT_OPTIONS_KEY (std::string,                    PublicSdk)
+ DEX2OAT_OPTIONS_KEY (Unit,                           ForceAllowOjInlines)
+ DEX2OAT_OPTIONS_KEY (std::string,                    ApexVersions)
+ DEX2OAT_OPTIONS_KEY (Unit,                           ForcePaletteCompilationHooks)
++DEX2OAT_OPTIONS_KEY (Unit,                           ExplicitFaultChecks)
+ DEX2OAT_OPTIONS_KEY (std::vector<std::string>,       PreloadedClasses)
+ DEX2OAT_OPTIONS_KEY (std::vector<int>,               PreloadedClassesFds)
+ 
+diff --git a/dex2oat/linker/image_test.h b/dex2oat/linker/image_test.h
+index 1d6b9a0..fee6ec8 100644
+--- a/dex2oat/linker/image_test.h
++++ b/dex2oat/linker/image_test.h
+@@ -272,6 +272,8 @@ inline void ImageTest::DoCompile(ImageHeader::StorageMode storage_mode,
+       key_value_store.PutNonDeterministic(OatHeader::kApexVersionsKey,
+                                           Runtime::Current()->GetApexVersions());
+       key_value_store.Put(OatHeader::kConcurrentCopying, compiler_options_->EmitReadBarrier());
++      key_value_store.Put(OatHeader::kExplicitFaultChecksKey,
++                          compiler_options_->HasExplicitFaultChecks());
+       key_value_store.Put(OatHeader::kEnableProfileCodeKey, compiler_options_->EnableProfileCode());
+ 
+       std::vector<std::unique_ptr<ElfWriter>> elf_writers;
+diff --git a/runtime/class_linker.cc b/runtime/class_linker.cc
+index 4b3c667..c125622 100644
+--- a/runtime/class_linker.cc
++++ b/runtime/class_linker.cc
+@@ -2167,6 +2167,10 @@ bool ClassLinker::AddImageSpace(gc::space::ImageSpace* space,
+         *error_msg = "GCs do not match";
+         return false;
+       }
++      if (oat_header->HasExplicitFaultChecks() != Runtime::kUseExplicitFaultChecks) {
++        *error_msg = "Explicit fault checks mode does not match";
++        return false;
++      }
+ 
+       // Check if the dex checksums match the dex files that we just loaded.
+       uint32_t* checksums = reinterpret_cast<uint32_t*>(
+diff --git a/runtime/gc/space/image_space.cc b/runtime/gc/space/image_space.cc
+index 1333c1b..c982ce3 100644
+--- a/runtime/gc/space/image_space.cc
++++ b/runtime/gc/space/image_space.cc
+@@ -2619,6 +2619,15 @@ class ImageSpace::BootImageLoader {
+                                   error_msg->c_str());
+         return false;
+       }
++      if (oat_file->GetOatHeader().GetKeyValueStoreSize() != 0u &&
++          oat_file->GetOatHeader().HasExplicitFaultChecks() != Runtime::kUseExplicitFaultChecks) {
++        *error_msg = StringPrintf(
++            "Oat file '%s' explicit fault checks mismatch (oat: %d, runtime: %d)",
++            oat_filename.c_str(),
++            oat_file->GetOatHeader().HasExplicitFaultChecks(),
++            Runtime::kUseExplicitFaultChecks);
++        return false;
++      }
+       const ImageHeader& image_header = space->GetImageHeader();
+       uint32_t oat_checksum = oat_file->GetOatHeader().GetChecksum();
+       uint32_t image_oat_checksum = image_header.GetOatChecksum();
+@@ -3228,6 +3237,14 @@ bool ImageSpace::ValidateOatFile(const OatFile& oat_file,
+                      ShouldEnableProfileCode());
+       return false;
+     }
++
++    if (oat_file.GetOatHeader().HasExplicitFaultChecks() != Runtime::kUseExplicitFaultChecks) {
++      *error_msg = ART_FORMAT(
++          "ValidateOatFile explicit fault checks mismatch (oat file: {}, runtime: {})",
++          oat_file.GetOatHeader().HasExplicitFaultChecks(),
++          Runtime::kUseExplicitFaultChecks);
++      return false;
++    }
+   }
+ 
+   size_t dex_file_index = 0;  // Counts only primary dex files.
+diff --git a/runtime/oat/oat.cc b/runtime/oat/oat.cc
+index 49d0e83..c71db17 100644
+--- a/runtime/oat/oat.cc
++++ b/runtime/oat/oat.cc
+@@ -483,6 +483,8 @@ uint32_t OatHeader::GetAssumeValueSdkInt() const {
+ 
+ bool OatHeader::IsProfileCodeEnabled() const { return IsKeyEnabled(kEnableProfileCodeKey); }
+ 
++bool OatHeader::HasExplicitFaultChecks() const { return IsKeyEnabled(kExplicitFaultChecksKey); }
++
+ CompilerFilter::Filter OatHeader::GetCompilerFilter() const {
+   CompilerFilter::Filter filter;
+   const char* key_value = GetStoreValueByKey(kCompilerFilter);
+diff --git a/runtime/oat/oat.h b/runtime/oat/oat.h
+index e8c39f8..c0fd69d 100644
+--- a/runtime/oat/oat.h
++++ b/runtime/oat/oat.h
+@@ -65,6 +65,7 @@ class EXPORT PACKED(4) OatHeader {
+   // repeated descriptor:value pairings.
+   static constexpr const char* kAssumeValueSdkIntKey = "assume-value-sdk-int";
+   static constexpr const char* kEnableProfileCodeKey = "enable-profile-code";
++  static constexpr const char* kExplicitFaultChecksKey = "explicit-fault-checks";
+ 
+   // Fields listed here are key value store fields that are deterministic across hosts and devices,
+   // meaning they should have exactly the same value when the oat file is generated on different
+@@ -76,7 +77,7 @@ class EXPORT PACKED(4) OatHeader {
+   // excluded from the oat checksum computation. This makes the oat checksum deterministic across
+   // hosts and devices, which is important for Cloud Compilation, where we generate an oat file on a
+   // host and use it on a device.
+-  static constexpr std::array<std::string_view, 11> kDeterministicFields{kDebuggableKey,
++  static constexpr std::array<std::string_view, 12> kDeterministicFields{kDebuggableKey,
+                                                                          kNativeDebuggableKey,
+                                                                          kCompilerFilter,
+                                                                          kClassPathKey,
+@@ -86,7 +87,8 @@ class EXPORT PACKED(4) OatHeader {
+                                                                          kCompilationReasonKey,
+                                                                          kRequiresImage,
+                                                                          kAssumeValueSdkIntKey,
+-                                                                         kEnableProfileCodeKey};
++                                                                         kEnableProfileCodeKey,
++                                                                         kExplicitFaultChecksKey};
+ 
+   static constexpr std::array<std::pair<std::string_view, size_t>, 2>
+       kNonDeterministicFieldsAndLengths{
+@@ -193,6 +195,7 @@ class EXPORT PACKED(4) OatHeader {
+   bool HasAssumeValueSdkInt() const;
+   uint32_t GetAssumeValueSdkInt() const;
+   bool IsProfileCodeEnabled() const;
++  bool HasExplicitFaultChecks() const;
+ 
+   const uint8_t* GetOatAddress(StubType type) const;
+ 
+diff --git a/runtime/oat/oat_file.cc b/runtime/oat/oat_file.cc
+index b83ac60..069e9a0 100644
+--- a/runtime/oat/oat_file.cc
++++ b/runtime/oat/oat_file.cc
+@@ -1928,6 +1928,8 @@ class OatFileBackedByVdex final : public OatFileBase {
+               gUseReadBarrier ? OatHeader::kTrueValue : OatHeader::kFalseValue);
+     store.Put(OatHeader::kEnableProfileCodeKey,
+               ShouldEnableProfileCode() ? OatHeader::kTrueValue : OatHeader::kFalseValue);
++    store.Put(OatHeader::kExplicitFaultChecksKey,
++              Runtime::kUseExplicitFaultChecks ? OatHeader::kTrueValue : OatHeader::kFalseValue);
+     if (context != nullptr) {
+       store.Put(OatHeader::kClassPathKey, context->EncodeContextForOatFile(""));
+     }
+diff --git a/runtime/oat/oat_file_assistant.cc b/runtime/oat/oat_file_assistant.cc
+index f201dca..53d558f 100644
+--- a/runtime/oat/oat_file_assistant.cc
++++ b/runtime/oat/oat_file_assistant.cc
+@@ -499,6 +499,11 @@ OatFileAssistant::OatStatus OatFileAssistant::GivenOatFileStatus(const OatFile&
+     return kOatCannotOpen;
+   }
+ 
++  if (file.GetOatHeader().HasExplicitFaultChecks() != Runtime::kUseExplicitFaultChecks) {
++    *error_msg = "Explicit fault checks state mismatch";
++    return kOatCannotOpen;
++  }
++
+   // Verify the dex checksum.
+   if (!DexChecksumUpToDate(file, error_msg)) {
+     LOG(ERROR) << *error_msg;
+diff --git a/runtime/runtime.cc b/runtime/runtime.cc
+index ea10528..6a1c24f 100644
+--- a/runtime/runtime.cc
++++ b/runtime/runtime.cc
+@@ -2012,22 +2012,24 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+   InitPlatformSignalHandlers();
+ 
+   // Change the implicit checks flags based on runtime architecture.
+-  switch (kRuntimeQuickCodeISA) {
+-    case InstructionSet::kArm64:
+-      implicit_suspend_checks_ = true;
+-      FALLTHROUGH_INTENDED;
+-    case InstructionSet::kArm:
+-    case InstructionSet::kThumb2:
+-    case InstructionSet::kRiscv64:
+-    case InstructionSet::kX86:
+-    case InstructionSet::kX86_64:
+-      implicit_null_checks_ = true;
+-      // Historical note: Installing stack protection was not playing well with Valgrind.
+-      implicit_so_checks_ = true;
+-      break;
+-    default:
+-      // Keep the defaults.
+-      break;
++  if (!kUseExplicitFaultChecks) {
++    switch (kRuntimeQuickCodeISA) {
++      case InstructionSet::kArm64:
++        implicit_suspend_checks_ = true;
++        FALLTHROUGH_INTENDED;
++      case InstructionSet::kArm:
++      case InstructionSet::kThumb2:
++      case InstructionSet::kRiscv64:
++      case InstructionSet::kX86:
++      case InstructionSet::kX86_64:
++        implicit_null_checks_ = true;
++        // Historical note: Installing stack protection was not playing well with Valgrind.
++        implicit_so_checks_ = true;
++        break;
++      default:
++        // Keep the defaults.
++        break;
++    }
+   }
+ 
+ #ifdef ART_USE_RESTRICTED_MODE
+@@ -2035,8 +2037,9 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+   implicit_suspend_checks_ = false;
+ #endif  // ART_USE_RESTRICTED_MODE
+ 
+-  fault_manager.Init(!no_sig_chain_);
+-  if (!no_sig_chain_) {
++  const bool use_sig_chain = !no_sig_chain_ && (!kUseExplicitFaultChecks || gUseUserfaultfd);
++  fault_manager.Init(use_sig_chain);
++  if (use_sig_chain) {
+     if (HandlesSignalsInCompiledCode()) {
+       // These need to be in a specific order.  The null point check handler must be
+       // after the suspend check and stack overflow check handlers.
+diff --git a/runtime/runtime.h b/runtime/runtime.h
+index dda02da..040a24e 100644
+--- a/runtime/runtime.h
++++ b/runtime/runtime.h
+@@ -1179,6 +1179,16 @@ class Runtime {
+ 
+   bool AreMetricsInitialized() const { return metrics_reporter_ != nullptr; }
+ 
++#ifdef ART_USE_EXPLICIT_FAULT_CHECKS
++  static constexpr bool kUseExplicitFaultChecks = true;
++#else
++  static constexpr bool kUseExplicitFaultChecks = false;
++#endif
++
++  bool HasExplicitFaultChecks() const {
++    return !implicit_null_checks_ && !implicit_so_checks_ && !implicit_suspend_checks_;
++  }
++
+   std::optional<AssumeValueSignature> LookupAssumeValueSignature(ArtField* field) const;
+ 
+ #ifdef ART_USE_SIMULATOR
+diff --git a/runtime/runtime_image.cc b/runtime/runtime_image.cc
+index 49eecc6..dc61e9e 100644
+--- a/runtime/runtime_image.cc
++++ b/runtime/runtime_image.cc
+@@ -1147,6 +1147,9 @@ class RuntimeImageHelper {
+                         oat_dex_file->GetOatFile()->GetClassLoaderContext());
+     key_value_store.Put(OatHeader::kConcurrentCopying,
+                         gUseReadBarrier ? OatHeader::kTrueValue : OatHeader::kFalseValue);
++    key_value_store.Put(OatHeader::kExplicitFaultChecksKey,
++                        Runtime::kUseExplicitFaultChecks ? OatHeader::kTrueValue
++                                                         : OatHeader::kFalseValue);
+ 
+     std::unique_ptr<const InstructionSetFeatures> isa_features =
+         InstructionSetFeatures::FromCppDefines();
+-- 
+2.56.1
+

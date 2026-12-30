@@ -1,0 +1,4 @@
+# Our services in the SELinux policy: type, HAL attribute, program.
+# The types are named as in system/sepolicy/vendor/, the package does not have them.
+hal_graphics_allocator_default	hal_graphics_allocator	/vendor/bin/hw/vendor.nx2.graphics.allocator-service
+hal_graphics_composer_default	hal_graphics_composer	/vendor/bin/hw/vendor.nx2.graphics.composer-service

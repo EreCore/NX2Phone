@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Reject both BPF ring buffer types before the NOMMU vmap trap.
+# Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/kernel/bpf/ringbuf.c b/kernel/bpf/ringbuf.c
+index d706c4b..261536c 100644
+--- a/kernel/bpf/ringbuf.c
++++ b/kernel/bpf/ringbuf.c
+@@ -199,6 +199,14 @@ static struct bpf_map *ringbuf_map_alloc(union bpf_attr *attr)
+ 	    !PAGE_ALIGNED(attr->max_entries))
+ 		return ERR_PTR(-EINVAL);
+ 
++	/* Both ring types require two adjacent aliases of the data pages.
++	 * NOMMU vmap() is a BUG, and a single mapping breaks wrapped records.
++	 */
++	if (IS_ENABLED(CONFIG_LKL) && !IS_ENABLED(CONFIG_MMU)) {
++		pr_warn_once("BPF: ring buffers require double mapping, unavailable on NOMMU LKL\n");
++		return ERR_PTR(-EOPNOTSUPP);
++	}
++
+ 	rb_map = bpf_map_area_alloc(sizeof(*rb_map), NUMA_NO_NODE);
+ 	if (!rb_map)
+ 		return ERR_PTR(-ENOMEM);

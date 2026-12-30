@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- What this device is, for servicemanager's question "is that service declared?".
+     The services themselves are in /vendor/etc/vintf/manifest/, one file with each package:
+     nx2_allocator.xml, nx2_mapper.xml, nx2_composer.xml. -->
+<!-- Project maintainer: EreCore (Dean Schroeder) -->
+<manifest version="9.0" type="device" target-level="202604">
+    <sepolicy>
+        <version>202604</version>
+    </sepolicy>
+</manifest>

@@ -1,0 +1,45 @@
+LKL: consume the saved signal mask when the guest takes a signal
+
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -33,7 +33,7 @@
+ 
+ static asmlinkage long sys_new_thread_group_leader(void);
+ static asmlinkage long sys_nx2_exec(int fd, const char __user *comm);
+-static asmlinkage long sys_nx2_signal_dequeue(struct siginfo __user *uinfo, struct sigaction __user *uact);
++static asmlinkage long sys_nx2_signal_dequeue(struct siginfo __user *uinfo, struct sigaction __user *uact, sigset_t __user *umask);
+ static asmlinkage long sys_nx2_flags_addr(void);
+ static asmlinkage long sys_nx2_set_reaper(void);
+ static asmlinkage long sys_nx2_dev_map(unsigned int fd, unsigned long len,
+@@ -409,7 +409,8 @@
+ void nx2_signal_stop(int signr);   /* kernel/signal.c */
+ void nx2_signal_freeze(void);
+ 
+-SYSCALL_DEFINE2(nx2_signal_dequeue, struct siginfo __user *, uinfo, struct sigaction __user *, uact)
++SYSCALL_DEFINE3(nx2_signal_dequeue, struct siginfo __user *, uinfo, struct sigaction __user *, uact,
++		sigset_t __user *, umask)
+ {
+ 	kernel_siginfo_t info;
+ 	enum pid_type type;
+@@ -422,6 +423,7 @@
+ 		sig = dequeue_signal(&current->blocked, &info, &type);
+ 		if (!sig) {
+ 			spin_unlock_irq(&current->sighand->siglock);
++			restore_saved_sigmask();
+ 			return 0;
+ 		}
+ 		ka = current->sighand->action[sig - 1];
+@@ -445,6 +447,13 @@
+ 		return -EFAULT;
+ 	if (copy_to_user(uact, &ka.sa, sizeof(ka.sa)))
+ 		return -EFAULT;
++	/* LKL has no return-to-userspace path. As in setup_rt_frame and
++	 * signal_setup_done, save the mask from before a temporary wait,
++	 * then consume the request. Otherwise a later epoll_pwait can
++	 * silently restore the mask of a nested signal handler. */
++	if (umask && copy_to_user(umask, sigmask_to_save(), sizeof(sigset_t)))
++		return -EFAULT;
++	clear_restore_sigmask();
+ 	return sig;
+ }
+ 

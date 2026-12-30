@@ -1,0 +1,38 @@
+nx2: the heap's address space is not memory
+
+Zygote compacts its heap before the first fork and makes all of it readable,
+then writable, 512 MiB with our settings. Elsewhere that costs nothing, here
+readable pages are memory. Only the part in use is touched now.
+Project maintainer: EreCore (Dean Schroeder)
+
+diff --git a/runtime/gc/heap.cc b/runtime/gc/heap.cc
+--- a/runtime/gc/heap.cc
++++ b/runtime/gc/heap.cc
+@@ -2654,7 +2654,12 @@
+     zygote_collector.SetSwapSemiSpaces(false);
+     zygote_collector.Run(kGcCauseCollectorTransition, false);
+     if (reset_main_space) {
+-      main_space_->GetMemMap()->Protect(PROT_READ | PROT_WRITE);
++      // Only what the new space starts with. All of it would be all of the heap's memory:
++      // address space alone costs nothing on our machine, writable pages do.
++      const size_t used = RoundUp(std::max<size_t>(main_space_->End() - main_space_->Begin(),
++                                                   kDefaultInitialSize), gPageSize);
++      CheckedCall(mprotect, "main space after compaction", main_space_->Begin(),
++                  std::min(used, main_space_->Capacity()), PROT_READ | PROT_WRITE);
+       madvise(main_space_->Begin(), main_space_->Capacity(), MADV_DONTNEED);
+       MemMap mem_map = main_space_->ReleaseMemMap();
+       RemoveSpace(main_space_);
+diff --git a/runtime/gc/collector/semi_space.cc b/runtime/gc/collector/semi_space.cc
+index f346944..b765e58 100644
+--- a/runtime/gc/collector/semi_space.cc
++++ b/runtime/gc/collector/semi_space.cc
+@@ -225,7 +225,8 @@ void SemiSpace::MarkingPhase() {
+       // rosaloc verification can read the metadata magic number and
+       // protect it with PROT_NONE later in FinishPhase().
+       VLOG(heap) << "Protecting from_space_ with PROT_READ : " << *from_space_;
+-      from_space_->GetMemMap()->Protect(PROT_READ);
++      // Only what was in use: readable pages are memory on our machine, address space is not.
++      CheckedCall(mprotect, "from space", from_space_->Begin(), from_space_->Size(), PROT_READ);
+     }
+   }
+   heap_->PreSweepingGcVerification(this);
